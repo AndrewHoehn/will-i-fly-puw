@@ -4,6 +4,7 @@ from pydantic import BaseModel
 from typing import List, Optional
 import logging
 import os
+import threading
 from datetime import datetime, timezone, timedelta
 from dateutil import tz
 
@@ -82,12 +83,15 @@ def sync_and_invalidate(full_sync=False):
 # Scheduler Setup
 scheduler = BackgroundScheduler()
 
-# Quick Sync every 45 minutes (Active Window: -4h to +8h)
-# Uses 1 API call per run -> ~32 calls/day
-scheduler.add_job(lambda: sync_and_invalidate(full_sync=False), 'interval', minutes=45)
+# Quick Sync every 60 minutes (Active Window: -4h to +8h)
+# Uses 1 API call per run -> ~24 calls/day
+# Reduced from 45min to reduce API usage while maintaining freshness
+scheduler.add_job(lambda: sync_and_invalidate(full_sync=False), 'interval', minutes=60)
 
 # Full Sync every 8 hours (Deep Refresh: -12h to +48h)
-# Uses 1 API call per run -> ~3 calls/day
+# Uses 5 API calls (1 for -12h, 4 for +48h) -> ~15 calls/day
+# Also runs gap filling (max 2 gaps = 4 API calls) -> up to ~19 calls/day from this job
+# Total expected: ~24 quick + ~19 full + ~10 startup = ~53 calls/day (reduced from 690)
 scheduler.add_job(lambda: sync_and_invalidate(full_sync=True), 'interval', hours=8)
 
 # Database Backup every 24 hours
@@ -103,15 +107,24 @@ scheduler.start()
 def startup_event():
     """
     Run on application startup.
-    Checks if the database is empty and performs an initial sync if needed.
+    Performs initial sync in background thread to prevent blocking health checks.
     """
-    logger.info("Application startup: Checking for initial data...")
-    try:
-        # smart_sync has built-in logic: if DB is empty, it does a full backfill/forward fill.
-        # We force full_sync=True on startup to ensure we have the next 48h of data immediately.
-        sync_and_invalidate(full_sync=True)
-    except Exception as e:
-        logger.error(f"Failed to perform initial sync on startup: {e}")
+    logger.info("Application startup: Starting background sync...")
+
+    def background_initial_sync():
+        """Run initial sync in background to avoid blocking startup"""
+        try:
+            logger.info("Background initial sync starting...")
+            # smart_sync has built-in logic: if DB is empty, it does a full backfill/forward fill.
+            sync_and_invalidate(full_sync=True)
+            logger.info("Background initial sync completed successfully")
+        except Exception as e:
+            logger.error(f"Failed to perform initial sync on startup: {e}", exc_info=True)
+
+    # Start sync in background thread so app can respond to health checks immediately
+    sync_thread = threading.Thread(target=background_initial_sync, daemon=True)
+    sync_thread.start()
+    logger.info("Application startup complete - sync running in background")
 
 # --- Models ---
 class Flight(BaseModel):

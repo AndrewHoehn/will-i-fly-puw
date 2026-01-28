@@ -308,37 +308,48 @@ class FlightData:
         self._verify_unknowns(now)
 
         # --- Smart Gap Backfill ---
-        # Check for missing days in the last week and backfill if needed.
-        # This runs on every sync (Quick or Full) to ensure robustness.
-        self.fill_data_gaps(days_back=7)
-        
+        # ONLY run gap filling on full sync (every 8 hours) to reduce API usage
+        # Running on every quick sync (45 min) was causing excessive API calls
+        if full_sync:
+            self.fill_data_gaps(days_back=7)
+
         return "Sync Complete"
 
-    def fill_data_gaps(self, days_back=7):
+    def fill_data_gaps(self, days_back=7, max_gaps_per_run=2):
         """
         Checks the last N days for missing data (0 flights) and backfills if needed.
+
+        Args:
+            days_back: Number of days to check
+            max_gaps_per_run: Maximum number of gaps to fill per sync (prevents excessive API usage)
         """
         logger.info(f"Checking for data gaps over the last {days_back} days...")
         daily_counts = self.history_db.get_daily_flight_counts(days_back)
         now = datetime.now(timezone.utc)
-        
+
+        gaps_filled = 0
         for i in range(days_back):
             # Check each day
             check_date = now - timedelta(days=i)
             date_str = check_date.strftime("%Y-%m-%d")
             
-            # If count is 0 or missing, backfill
+            # If count is 0 or missing, backfill (with rate limiting)
             # We assume a healthy day has at least 1 flight.
             if daily_counts.get(date_str, 0) == 0:
+                # Rate limiting: don't fill more than max_gaps_per_run gaps per sync
+                if gaps_filled >= max_gaps_per_run:
+                    logger.info(f"Gap detected for {date_str}, but already filled {gaps_filled} gaps this run. Will fill next sync.")
+                    continue
+
                 logger.info(f"Gap detected for {date_str}. Backfilling...")
-                
+
                 all_new_flights = []
 
                 # Define 24h window for that day (UTC)
                 # We want the full UTC day
                 start_of_day = check_date.replace(hour=0, minute=0, second=0, microsecond=0)
                 end_of_day = start_of_day + timedelta(hours=23, minutes=59)
-                
+
                 # Fetch in 12h chunks to be safe with API limits/pagination if any
                 # Chunk 1: 00:00 - 12:00
                 chunk1_end = start_of_day + timedelta(hours=12)
@@ -346,20 +357,26 @@ class FlightData:
                 self.db.upsert_flights(flights1)
                 all_new_flights.extend(flights1)
                 time.sleep(1.5)
-                
+
                 # Chunk 2: 12:00 - 23:59
                 flights2 = self.api.fetch_flights(chunk1_end, end_of_day)
                 self.db.upsert_flights(flights2)
                 all_new_flights.extend(flights2)
                 time.sleep(1.5)
-                
+
                 # Generate retroactive predictions for these flights
                 if all_new_flights:
                     self._generate_retroactive_predictions(all_new_flights)
 
-                logger.info(f"Backfill complete for {date_str}")
+                gaps_filled += 1
+                logger.info(f"Backfill complete for {date_str} ({gaps_filled}/{max_gaps_per_run} gaps filled this run)")
             else:
                 logger.debug(f"Data present for {date_str} ({daily_counts[date_str]} flights). Skipping.")
+
+        if gaps_filled > 0:
+            logger.info(f"Gap filling complete: {gaps_filled} gap(s) filled this run")
+        else:
+            logger.info("No gaps detected in recent data")
 
     def _generate_retroactive_predictions(self, flights):
         """
