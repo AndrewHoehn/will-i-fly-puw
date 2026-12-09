@@ -1,5 +1,5 @@
 # Multi-stage build for production deployment
-FROM node:18-alpine AS frontend-builder
+FROM node:22-alpine AS frontend-builder
 
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
@@ -26,13 +26,13 @@ RUN mkdir -p /app/data
 
 # Environment variables
 ENV PYTHONUNBUFFERED=1
-ENV DATABASE_PATH=/app/data/history.db
+ENV DATABASE_PATH=/data/history.db
 
 EXPOSE 8000
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-  CMD python -c "import requests; requests.get('http://localhost:8000/api/dashboard')"
+# Health check (lightweight /health endpoint, never /api/dashboard)
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD python -c "import requests; r = requests.get('http://localhost:8000/health', timeout=4); r.raise_for_status()"
 
 # Start the application
 CMD ["uvicorn", "backend.api:app", "--host", "0.0.0.0", "--port", "8000"]

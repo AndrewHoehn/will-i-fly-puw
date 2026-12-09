@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import axios from 'axios'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
@@ -17,7 +17,9 @@ import {
   ExternalLink,
   Map,
   Camera,
-  Info
+  Info,
+  Navigation,
+  Radio
 } from 'lucide-react'
 import './App.css'
 import { HowItWorksPage } from './components/HowItWorksPage'
@@ -28,11 +30,11 @@ import { AdminDashboardPage } from './components/AdminDashboardPage'
 import { formatWeatherPlain, formatAirportFull, formatChanceLevel, formatMultiAirportWeather } from './utils/helpers'
 
 const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:8000/api')
+const MotionDiv = motion.div
 
 function App() {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
-  const [refreshing, setRefreshing] = useState(false)
   const [activeView, setActiveView] = useState('flights') // flights, how-it-works, resources, database, admin
   const [flightTab, setFlightTab] = useState('future') // future, history (for flights view)
   const [filterDirection, setFilterDirection] = useState('all') // all, arrival, departure
@@ -97,10 +99,31 @@ function App() {
   }
 
   useEffect(() => {
-    fetchData()
-    // Poll every minute
-    const interval = setInterval(fetchData, 60000)
-    return () => clearInterval(interval)
+    let lastFetchTime = 0
+    const runFetch = () => {
+      lastFetchTime = Date.now()
+      fetchData()
+    }
+
+    runFetch()
+    // Poll every 2 minutes, pausing when tab is hidden to avoid wasted requests
+    const interval = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        runFetch()
+      }
+    }, 120000)
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFetchTime > 120000) {
+        runFetch()
+      }
+    }
+    document.addEventListener('visibilitychange', handleVisibility)
+
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', handleVisibility)
+    }
   }, [])
 
   if (loading) return <div className="loading">Loading Flight Data...</div>
@@ -239,6 +262,30 @@ function App() {
                 <FAAStatus airport="BOI" status={data?.faa_status?.BOI} />
               </div>
             </div>
+
+            {/* Live Radar Inbound / Active Aircraft Banner (adsb.fi) */}
+            {data?.live_aircraft && data.live_aircraft.length > 0 && (
+              <LiveRadarBanner aircraft={data.live_aircraft} />
+            )}
+
+            {/* Live Aviation Weather Briefing (METAR/TAF + Runway + Trend + PIREPs) */}
+            {data?.aviation_briefing && Object.keys(data.aviation_briefing).length > 0 && (
+              <AviationBriefingBar
+                briefing={data.aviation_briefing}
+                trend={data?.puw_trend}
+                pireps={data?.pirep_summary}
+              />
+            )}
+
+            {/* 24-Hour PUW Aviation Timeline with Pinned Flights */}
+            {data?.hourly_timeline && data.hourly_timeline.length > 0 && (
+              <HourlyTimeline timeline={data.hourly_timeline} />
+            )}
+
+            {/* Backup Airport Options (GEG / LWS) & Road/Cam Quick Links */}
+            {data?.alternate_airports && Object.keys(data.alternate_airports).length > 0 && (
+              <AlternateAirportsPanel alternates={data.alternate_airports} />
+            )}
 
             {/* Filters */}
             <div className="filters">
@@ -386,9 +433,231 @@ function App() {
             GitHub
           </a>
           <span style={{ marginRight: '16px' }}>•</span>
-          <span>Made with data from BTS, AviationStack & FlightAware</span>
+          <span>Made with data from NOAA Aviation Weather, Open-Meteo, FAA, AeroDataBox &amp; BTS</span>
         </div>
       </footer>
+    </div>
+  )
+}
+
+const LiveRadarBanner = ({ aircraft }) => {
+  if (!aircraft || aircraft.length === 0) return null
+  return (
+    <div className="live-radar-banner">
+      <div className="radar-header">
+        <Radio size={15} className="radar-pulse-icon" />
+        <span>Live Radar Near PUW</span>
+      </div>
+      <div className="radar-list">
+        {aircraft.map((ac) => (
+          <div key={ac.flight_id} className={`radar-chip ${ac.alert ? 'has-alert' : ''}`}>
+            <strong>{ac.flight_number}</strong>
+            <span className="radar-route">{ac.route}</span>
+            <span className="radar-telemetry">
+              {ac.distance_nm != null ? `${ac.distance_nm} nm ${ac.compass_dir || ''}` : ''}
+              {ac.altitude_ft != null ? ` · ${ac.altitude_ft.toLocaleString()} ft` : ''}
+              {ac.ground_speed_kt != null ? ` · ${ac.ground_speed_kt} kt` : ''}
+              {ac.phase ? ` · ${ac.phase}` : ''}
+              {ac.eta_minutes != null ? ` · ETA ~${ac.eta_minutes}m` : ''}
+            </span>
+            {ac.alert && <span className="radar-alert-tag">⚠ {ac.alert}</span>}
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+const AviationBriefingBar = ({ briefing, trend, pireps }) => {
+  const order = ['KPUW', 'KSEA', 'KBOI'].filter((c) => briefing[c])
+  if (order.length === 0) return null
+
+  const activeRunway = trend?.active_runway
+  const trendDeteriorating = trend?.visibility_trend === 'deteriorating' || trend?.ceiling_trend === 'lowering' || trend?.fog_risk
+  const hasPirepHazard = pireps && (pireps.max_icing === 'moderate' || pireps.max_icing === 'severe' || pireps.max_turbulence === 'moderate' || pireps.max_turbulence === 'severe' || pireps.poor_braking)
+
+  return (
+    <div className="aviation-briefing-wrapper">
+      <div className="aviation-briefing-bar">
+        {order.map((code) => {
+          const b = briefing[code]
+          const cat = (b.flight_category || 'UNKNOWN').toUpperCase()
+          const shortCode = code.startsWith('K') ? code.slice(1) : code
+          const parts = []
+          if (b.temperature_f != null) parts.push(`${Math.round(b.temperature_f)}°F`)
+          if (b.visibility_miles != null) parts.push(`${b.visibility_miles}mi`)
+          if (b.ceiling_ft != null) parts.push(`Ceil ${b.ceiling_ft}ft`)
+          if (b.wind_speed_knots != null) {
+            parts.push(
+              b.wind_gust_knots
+                ? `${Math.round(b.wind_speed_knots)}G${Math.round(b.wind_gust_knots)}kt`
+                : `${Math.round(b.wind_speed_knots)}kt`
+            )
+          }
+          return (
+            <div key={code} className="briefing-chip" title={b.raw_metar || b.raw_taf || ''}>
+              <span className="briefing-airport">{shortCode}</span>
+              {b.flight_category && (
+                <span className={`flt-cat-pill flt-${cat.toLowerCase()}`}>{cat}</span>
+              )}
+              <span className="briefing-details">{parts.join(' · ')}</span>
+            </div>
+          )
+        })}
+      </div>
+
+      <div className="aviation-meta-row">
+        {activeRunway && (
+          <span
+            className={`meta-pill ${activeRunway.runway === '23' ? 'warn' : ''}`}
+            title={`Minimums: ${activeRunway.min_ceiling_ft} ft / ${activeRunway.min_vis_mi} mi`}
+          >
+            <Navigation size={12} />
+            PUW RWY {activeRunway.runway} ({activeRunway.approach})
+          </span>
+        )}
+        {trend?.summary && (
+          <span className={`meta-pill ${trendDeteriorating ? 'warn' : ''}`}>
+            3h Trend: {trend.summary}
+          </span>
+        )}
+        {hasPirepHazard && (
+          <span className="meta-pill danger" title={pireps.hazards?.[0]?.raw || ''}>
+            <AlertTriangle size={12} />
+            PIREP: {pireps.summary}
+          </span>
+        )}
+        <a
+          href="https://weathercams.faa.gov"
+          target="_blank"
+          rel="noreferrer"
+          className="meta-pill link"
+          title="View live 4-direction FAA WeatherCams at KPUW"
+        >
+          <Camera size={12} />
+          PUW FAA Cams <ExternalLink size={11} />
+        </a>
+      </div>
+    </div>
+  )
+}
+
+const HourlyTimeline = ({ timeline }) => {
+  if (!timeline || timeline.length === 0) return null
+  return (
+    <div className="hourly-timeline-section">
+      <div className="section-mini-header">
+        <span>Next 24h at PUW (Ceiling, Visibility &amp; Scheduled Flights)</span>
+      </div>
+      <div className="hourly-timeline">
+        {timeline.map((slot) => {
+          const cat = (slot.flight_category || 'VFR').toUpperCase()
+          const hasFlights = slot.flights && slot.flights.length > 0
+          return (
+            <div key={slot.time_iso} className={`timeline-slot ${hasFlights ? 'has-flight' : ''}`}>
+              <div className="tl-top">
+                <span className="tl-hour">{slot.hour_label}</span>
+                <span className="tl-day">{slot.day_label}</span>
+              </div>
+              {slot.flight_category && (
+                <span className={`flt-cat-pill flt-${cat.toLowerCase()}`}>{cat}</span>
+              )}
+              <div className="tl-metrics">
+                {slot.ceiling_ft != null ? `${slot.ceiling_ft}ft` : 'Clr'} · {slot.visibility_miles != null ? `${slot.visibility_miles}mi` : '--'}
+              </div>
+              <div className="tl-sub">
+                {slot.temperature_f != null ? `${slot.temperature_f}°` : '--'} · {slot.wind_gust_knots || slot.wind_speed_knots || 0}kt
+              </div>
+              {hasFlights && (
+                <div className="tl-flights">
+                  {slot.flights.map((f, idx) => (
+                    <span key={idx} className="tl-flight-tag" title={`${f.number} ${f.route} (${f.local_time})`}>
+                      ✈ {f.number}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
+const AlternateAirportsPanel = ({ alternates }) => {
+  const [expanded, setExpanded] = useState(false)
+  const codes = ['KGEG', 'KLWS'].filter((c) => alternates[c])
+  if (codes.length === 0) return null
+
+  return (
+    <div className="alternate-panel">
+      <div className="alternate-header">
+        <div className="alternate-title">
+          <Map size={15} />
+          <span>Backup Airport Weather (Spokane GEG &amp; Lewiston LWS)</span>
+        </div>
+        <div className="alternate-actions">
+          <a
+            href="https://wsdot.com/Travel/Real-time/Map/"
+            target="_blank"
+            rel="noreferrer"
+            className="alt-link-btn"
+          >
+            US-195 Roads <ExternalLink size={11} />
+          </a>
+          <button
+            type="button"
+            className="alt-toggle-btn"
+            onClick={() => setExpanded(!expanded)}
+          >
+            {expanded ? 'Hide details' : 'Compare'}
+          </button>
+        </div>
+      </div>
+
+      {!expanded ? (
+        <div className="alternate-compact-row">
+          {codes.map((code) => {
+            const a = alternates[code]
+            const cat = (a.flight_category || 'UNKNOWN').toUpperCase()
+            const shortCode = code.slice(1)
+            return (
+              <div key={code} className="alt-compact-chip">
+                <strong>{shortCode}</strong>
+                <span className="alt-drive">~{a.drive_minutes}m drive</span>
+                {a.flight_category && <span className={`flt-cat-pill flt-${cat.toLowerCase()}`}>{cat}</span>}
+                <span className="alt-note">{a.comparison_note}</span>
+              </div>
+            )
+          })}
+        </div>
+      ) : (
+        <div className="alternate-airports-grid">
+          {codes.map((code) => {
+            const a = alternates[code]
+            const cat = (a.flight_category || 'UNKNOWN').toUpperCase()
+            return (
+              <div key={code} className="alt-card">
+                <div className="alt-card-top">
+                  <div>
+                    <strong>{code.slice(1)} — {a.airport_name}</strong>
+                    <div className="alt-drive">~{a.drive_minutes} min drive ({a.distance_miles} mi)</div>
+                  </div>
+                  {a.flight_category && <span className={`flt-cat-pill flt-${cat.toLowerCase()}`}>{cat}</span>}
+                </div>
+                <div className="alt-metrics">
+                  {a.temperature_f != null ? `${Math.round(a.temperature_f)}°F` : '--'}
+                  {a.visibility_miles != null ? ` · Vis ${a.visibility_miles}mi` : ''}
+                  {a.ceiling_ft != null ? ` · Ceil ${a.ceiling_ft}ft` : ''}
+                  {a.wind_speed_knots != null ? ` · Wind ${Math.round(a.wind_speed_knots)}kt` : ''}
+                </div>
+                <div className="alt-note">{a.comparison_note}</div>
+              </div>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }
@@ -567,7 +836,7 @@ const FlightTable = ({ flights, isFuture, onRiskClick }) => {
   }, {})
 
   return (
-    <motion.div
+    <MotionDiv
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -10 }}
@@ -604,7 +873,7 @@ const FlightTable = ({ flights, isFuture, onRiskClick }) => {
           </div>
         </div>
       ))}
-    </motion.div>
+    </MotionDiv>
   )
 }
 
@@ -614,14 +883,12 @@ const FlightRow = ({ flight, isFuture, onRiskClick }) => {
   const status = flight.status.toUpperCase()
   let statusClass = 'status-gray'
 
-  if (['LANDED', 'ARRIVED', 'SCHEDULED', 'EXPECTED'].includes(status)) {
+  if (['LANDED', 'ARRIVED', 'SCHEDULED', 'EXPECTED', 'ACTIVE', 'DEPARTED', 'EN ROUTE'].includes(status)) {
     statusClass = 'status-green'
   } else if (['CANCELLED', 'CANCELED'].includes(status)) {
     statusClass = 'status-red'
-  } else if (['DELAYED', 'UNKNOWN'].includes(status)) {
+  } else if (['DELAYED', 'UNKNOWN', 'UNCONFIRMED', 'CANCELEDUNCERTAIN', 'CANCELLEDUNCERTAIN'].includes(status)) {
     statusClass = 'status-orange'
-  } else if (['ACTIVE', 'DEPARTED', 'EN ROUTE'].includes(status)) {
-    statusClass = 'status-green'
   }
 
   // Determine risk border class for upcoming flights
@@ -694,9 +961,17 @@ const FlightRow = ({ flight, isFuture, onRiskClick }) => {
 
       {/* Status */}
       <td className="status-cell">
-        <span className={`status-badge ${statusClass}`}>
+        <span
+          className={`status-badge ${statusClass}`}
+          title={status === 'UNCONFIRMED' || status.includes('UNCERTAIN') ? 'Flight tracking signal lost; outcome unconfirmed' : undefined}
+        >
           {flight.status}
         </span>
+        {isFuture && flight.inbound_alert && (
+          <div style={{ fontSize: '0.75rem', color: '#ef4444', marginTop: '4px', fontWeight: 600 }}>
+            ⚠ {flight.inbound_alert}
+          </div>
+        )}
       </td>
 
       {/* Weather */}
@@ -792,18 +1067,15 @@ const FlightCard = ({ flight, isFuture, onRiskClick }) => {
   let statusClass = 'badge-gray'
   let borderClass = 'status-gray'
 
-  if (['LANDED', 'ARRIVED', 'SCHEDULED', 'EXPECTED'].includes(status)) {
+  if (['LANDED', 'ARRIVED', 'SCHEDULED', 'EXPECTED', 'ACTIVE', 'DEPARTED', 'EN ROUTE'].includes(status)) {
     statusClass = 'badge-green'
     borderClass = 'status-green'
   } else if (['CANCELLED', 'CANCELED'].includes(status)) {
     statusClass = 'badge-red'
     borderClass = 'status-red'
-  } else if (['DELAYED', 'UNKNOWN'].includes(status)) {
+  } else if (['DELAYED', 'UNKNOWN', 'UNCONFIRMED', 'CANCELEDUNCERTAIN', 'CANCELLEDUNCERTAIN'].includes(status)) {
     statusClass = 'badge-orange'
     borderClass = 'status-orange'
-  } else if (['ACTIVE', 'DEPARTED', 'EN ROUTE'].includes(status)) {
-    statusClass = 'badge-green' // Active is good
-    borderClass = 'status-green'
   }
 
   const isArrival = flight.type === 'arrival'
@@ -1042,7 +1314,49 @@ const Scorecard = ({ flights }) => {
 }
 
 const RiskDetailsModal = ({ flight, onClose }) => {
+  const dialogRef = useRef(null)
+  const pressedOutsideRef = useRef(false)
   const { risk_score, multi_airport_weather } = flight
+
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    if (!dialog.open) {
+      dialog.showModal()
+    }
+
+    const handleClose = () => {
+      onClose()
+    }
+    dialog.addEventListener('close', handleClose)
+
+    // Light-dismiss fallback for browsers lacking <dialog closedby="any"> (e.g. Safari)
+    const isOutside = (e) => {
+      const r = dialog.getBoundingClientRect()
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
+    }
+    const onPointerDown = (e) => {
+      pressedOutsideRef.current = isOutside(e)
+    }
+    const onPointerUp = (e) => {
+      if (pressedOutsideRef.current && isOutside(e)) {
+        dialog.close()
+      }
+      pressedOutsideRef.current = false
+    }
+
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      dialog.addEventListener('pointerdown', onPointerDown)
+      dialog.addEventListener('pointerup', onPointerUp)
+    }
+
+    return () => {
+      dialog.removeEventListener('close', handleClose)
+      dialog.removeEventListener('pointerdown', onPointerDown)
+      dialog.removeEventListener('pointerup', onPointerUp)
+    }
+  }, [onClose])
+
   if (!risk_score) return null
 
   const breakdown = risk_score.breakdown || {
@@ -1054,157 +1368,204 @@ const RiskDetailsModal = ({ flight, onClose }) => {
 
   const detailedFactors = risk_score.detailed_factors || []
 
-  // Helper to format weather description
+  // Helper to format weather description including ceiling, gusts, and flight category
   const formatWeather = (weather) => {
     if (!weather) return 'No data'
     const parts = []
-    if (weather.temperature_f) parts.push(`${Math.round(weather.temperature_f)}°F`)
-    if (weather.visibility_miles) parts.push(`Vis: ${weather.visibility_miles.toFixed(1)}mi`)
-    if (weather.wind_speed_knots) parts.push(`Wind: ${Math.round(weather.wind_speed_knots)}kn`)
-    return parts.length > 0 ? parts.join(', ') : 'No data'
+    if (weather.flight_category) parts.push(weather.flight_category)
+    if (weather.temperature_f != null) parts.push(`${Math.round(weather.temperature_f)}°F`)
+    if (weather.visibility_miles != null) parts.push(`Vis: ${Number(weather.visibility_miles).toFixed(1)}mi`)
+    if (weather.ceiling_ft != null) parts.push(`Ceil: ${weather.ceiling_ft}ft`)
+    if (weather.wind_speed_knots != null) {
+      const gustStr = weather.wind_gust_knots ? ` (G${Math.round(weather.wind_gust_knots)})` : ''
+      parts.push(`Wind: ${Math.round(weather.wind_speed_knots)}${gustStr}kn`)
+    }
+    if (weather.conditions) parts.push(weather.conditions)
+    return parts.length > 0 ? parts.join(' · ') : 'No data'
   }
 
   // Helper to determine if weather is concerning
   const isWeatherConcerning = (weather) => {
     if (!weather) return false
-    return (weather.visibility_miles && weather.visibility_miles < 3) ||
-           (weather.wind_speed_knots && weather.wind_speed_knots > 25)
+    const effWind = weather.wind_gust_knots || weather.wind_speed_knots
+    return (weather.visibility_miles != null && weather.visibility_miles < 3) ||
+           (weather.ceiling_ft != null && weather.ceiling_ft < 1000) ||
+           (effWind != null && effWind > 25)
   }
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-content" onClick={e => e.stopPropagation()}>
-        <div className="modal-header">
-          <h2>Cancellation Chance: {flight.airline} {flight.number}</h2>
-          <button className="close-btn" onClick={onClose}><XCircle size={24} /></button>
+    <dialog
+      ref={dialogRef}
+      className="risk-dialog modal-content"
+      aria-labelledby="risk-dialog-title"
+      closedby="any"
+    >
+      <div className="modal-header">
+        <h1 id="risk-dialog-title" style={{ margin: 0, fontSize: '1.35rem', color: '#fff' }}>
+          Cancellation Chance: {flight.airline} {flight.number}
+        </h1>
+        <button
+          type="button"
+          className="close-btn"
+          onClick={() => dialogRef.current?.close()}
+          aria-label="Close modal"
+          autofocus
+        >
+          <XCircle size={24} />
+        </button>
+      </div>
+      <div className="modal-body">
+        <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '20px' }}>
+          <div className={`risk-badge large ${risk_score.risk_level.toLowerCase()}`} style={{ fontSize: '1.5rem', padding: '10px 20px' }}>
+            {Math.round(risk_score.score)}% chance of cancellation
+          </div>
         </div>
-        <div className="modal-body">
-          <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '20px' }}>
-            <div className={`risk-badge large ${risk_score.risk_level.toLowerCase()}`} style={{ fontSize: '1.5rem', padding: '10px 20px' }}>
-              {Math.round(risk_score.score)}% chance of cancellation
-            </div>
-          </div>
-          <div style={{ textAlign: 'center', marginBottom: '20px', fontSize: '1.1rem', fontWeight: 600 }}>
-            {formatChanceLevel(risk_score.score).text}
-          </div>
+        <div style={{ textAlign: 'center', marginBottom: '20px', fontSize: '1.1rem', fontWeight: 600 }}>
+          {formatChanceLevel(risk_score.score).text}
+        </div>
 
-          {/* Multi-Airport Weather Display */}
-          {multi_airport_weather && Object.keys(multi_airport_weather).length > 0 && (
-            <div style={{ marginBottom: '24px' }}>
-              <h3 style={{ fontSize: '1rem', marginBottom: '12px', color: 'var(--text-primary)' }}>Weather Conditions</h3>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                {Object.entries(multi_airport_weather).map(([code, weather]) => {
-                  const isConcerning = isWeatherConcerning(weather)
-                  return (
-                    <div key={code} style={{
-                      padding: '12px',
-                      borderRadius: '8px',
-                      backgroundColor: isConcerning ? 'rgba(239, 68, 68, 0.1)' : 'var(--bg-secondary)',
-                      border: isConcerning ? '1px solid rgba(239, 68, 68, 0.3)' : '1px solid var(--border-default)',
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center'
-                    }}>
-                      <div>
-                        <div style={{ fontWeight: 600, marginBottom: '4px' }}>
-                          {code} {weather.airport_name && `(${weather.airport_name})`}
-                        </div>
-                        <div style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
-                          {formatWeather(weather)}
-                        </div>
+        {/* Multi-Airport Weather Display */}
+        {multi_airport_weather && Object.keys(multi_airport_weather).length > 0 && (
+          <div style={{ marginBottom: '24px' }}>
+            <h2 style={{ fontSize: '1rem', marginBottom: '12px', color: 'var(--text-primary)' }}>Weather Conditions</h2>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {Object.entries(multi_airport_weather).map(([code, weather]) => {
+                const isConcerning = isWeatherConcerning(weather)
+                return (
+                  <div key={code} style={{
+                    padding: '12px',
+                    borderRadius: '8px',
+                    backgroundColor: isConcerning ? 'rgba(239, 68, 68, 0.1)' : 'var(--bg-secondary)',
+                    border: isConcerning ? '1px solid rgba(239, 68, 68, 0.3)' : '1px solid var(--border-default)',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center'
+                  }}>
+                    <div>
+                      <div style={{ fontWeight: 600, marginBottom: '4px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                        <span>{code} {weather.airport_name && `(${weather.airport_name})`}</span>
+                        {weather.source && (
+                          <span style={{ fontSize: '0.72rem', padding: '1px 6px', borderRadius: '4px', background: 'rgba(148,163,184,0.15)', color: 'var(--text-secondary)' }}>
+                            {weather.source}
+                          </span>
+                        )}
                       </div>
-                      {isConcerning && (
-                        <span style={{ color: '#ef4444', fontSize: '1.2rem' }}>⚠️</span>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            </div>
-          )}
-
-          <div className="breakdown-table">
-            <div className="breakdown-row">
-              <span>Seasonal Baseline</span>
-              <span>+{breakdown.seasonal_baseline}%</span>
-            </div>
-            {breakdown.puw_weather_score !== undefined && breakdown.puw_weather_score !== 0 && (
-              <div className="breakdown-row">
-                <span>PUW Weather</span>
-                <span>+{breakdown.puw_weather_score}%</span>
-              </div>
-            )}
-            {breakdown.origin_weather_score !== undefined && breakdown.origin_weather_score !== 0 && (
-              <div className="breakdown-row">
-                <span>Origin Weather ({flight.origin})</span>
-                <span>+{breakdown.origin_weather_score.toFixed(1)}%</span>
-              </div>
-            )}
-            {breakdown.dest_weather_score !== undefined && breakdown.dest_weather_score !== 0 && (
-              <div className="breakdown-row">
-                <span>Destination Weather ({flight.destination})</span>
-                <span>+{breakdown.dest_weather_score.toFixed(1)}%</span>
-              </div>
-            )}
-            {breakdown.weather_score !== undefined && breakdown.weather_score !== 0 && (
-              <div className="breakdown-row">
-                <span>Weather Factors</span>
-                <span>+{breakdown.weather_score}%</span>
-              </div>
-            )}
-            {breakdown.history_adjustment !== 0 && (
-              <div className="breakdown-row highlight">
-                <span>Historical Adjustment</span>
-                <span>{breakdown.history_adjustment > 0 ? '+' : ''}{breakdown.history_adjustment.toFixed(1)}%</span>
-              </div>
-            )}
-            <div className="breakdown-total">
-              <span>Cancellation Chance</span>
-              <span>{Math.round(risk_score.score)}%</span>
-            </div>
-          </div>
-
-          <div className="factors-list">
-            <h3>Contributing Factors</h3>
-            {detailedFactors.length > 0 ? (
-              <div className="detailed-factors">
-                {detailedFactors.map((f, i) => (
-                  <div key={i} className={`factor-card ${f.category.toLowerCase()}`}>
-                    <div className="factor-header">
-                      <span className="factor-cat">{f.category}</span>
-                    </div>
-                    <div className="factor-desc">{f.description}</div>
-                    {f.category === 'History' && f.details && (
-                      <div className="factor-stats">
-                        <div className="stat-pill">
-                          <span className="label">Match:</span> {f.details.match_criteria}
-                        </div>
-                        <div className="stat-pill">
-                          <span className="label">Found:</span> {f.details.total_flights} flights
-                        </div>
-                        <div className="stat-pill highlight">
-                          <span className="label">Result:</span> {f.details.cancellation_rate}% Cancelled
-                        </div>
+                      <div style={{ fontSize: '0.9rem', color: 'var(--text-secondary)' }}>
+                        {formatWeather(weather)}
                       </div>
+                    </div>
+                    {isConcerning && (
+                      <span style={{ color: '#ef4444', fontSize: '1.2rem' }}>⚠️</span>
                     )}
                   </div>
-                ))}
-              </div>
-            ) : (
-              risk_score.factors.length > 0 ? (
-                <ul>
-                  {risk_score.factors.map((f, i) => (
-                    <li key={i}>{f}</li>
-                  ))}
-                </ul>
-              ) : (
-                <p style={{ color: '#64748b', fontStyle: 'italic' }}>No significant risk factors detected.</p>
-              )
-            )}
+                )
+              })}
+            </div>
+          </div>
+        )}
+
+        <div className="breakdown-table">
+          <div className="breakdown-row">
+            <span>Seasonal Baseline</span>
+            <span>+{breakdown.seasonal_baseline}%</span>
+          </div>
+          {breakdown.puw_weather_score !== undefined && breakdown.puw_weather_score !== 0 && (
+            <div className="breakdown-row">
+              <span>PUW Weather</span>
+              <span>+{breakdown.puw_weather_score}%</span>
+            </div>
+          )}
+          {breakdown.origin_weather_score !== undefined && breakdown.origin_weather_score !== 0 && (
+            <div className="breakdown-row">
+              <span>Origin Weather ({flight.origin})</span>
+              <span>+{breakdown.origin_weather_score.toFixed(1)}%</span>
+            </div>
+          )}
+          {breakdown.dest_weather_score !== undefined && breakdown.dest_weather_score !== 0 && (
+            <div className="breakdown-row">
+              <span>Destination Weather ({flight.destination})</span>
+              <span>+{breakdown.dest_weather_score.toFixed(1)}%</span>
+            </div>
+          )}
+          {breakdown.inbound_impact !== undefined && breakdown.inbound_impact !== 0 && (
+            <div className="breakdown-row highlight">
+              <span>Inbound Aircraft Impact</span>
+              <span>+{breakdown.inbound_impact.toFixed(1)}%</span>
+            </div>
+          )}
+          {breakdown.trend_impact !== undefined && breakdown.trend_impact !== 0 && (
+            <div className="breakdown-row highlight">
+              <span>3-Hour Weather Trend</span>
+              <span>+{breakdown.trend_impact.toFixed(1)}%</span>
+            </div>
+          )}
+          {breakdown.pirep_impact !== undefined && breakdown.pirep_impact !== 0 && (
+            <div className="breakdown-row highlight">
+              <span>Pilot Reports (PIREPs)</span>
+              <span>+{breakdown.pirep_impact.toFixed(1)}%</span>
+            </div>
+          )}
+          {breakdown.weather_score !== undefined && breakdown.weather_score !== 0 && (
+            <div className="breakdown-row">
+              <span>Weather Factors</span>
+              <span>+{breakdown.weather_score}%</span>
+            </div>
+          )}
+          {breakdown.history_adjustment !== undefined && breakdown.history_adjustment !== 0 && (
+            <div className="breakdown-row highlight">
+              <span>Historical Adjustment</span>
+              <span>{breakdown.history_adjustment > 0 ? '+' : ''}{breakdown.history_adjustment.toFixed(1)}%</span>
+            </div>
+          )}
+          {breakdown.calibration_adjustment !== undefined && Math.abs(breakdown.calibration_adjustment) >= 0.1 && (
+            <div className="breakdown-row">
+              <span>Historical Calibration</span>
+              <span>{breakdown.calibration_adjustment > 0 ? '+' : ''}{breakdown.calibration_adjustment.toFixed(1)}%</span>
+            </div>
+          )}
+          <div className="breakdown-total">
+            <span>Cancellation Chance</span>
+            <span>{Math.round(risk_score.score)}%</span>
           </div>
         </div>
+
+        <div className="factors-list">
+          <h3>Contributing Factors</h3>
+          {detailedFactors.length > 0 ? (
+            <div className="detailed-factors">
+              {detailedFactors.map((f, i) => (
+                <div key={i} className={`factor-card ${f.category.toLowerCase()}`}>
+                  <div className="factor-header">
+                    <span className="factor-cat">{f.category}</span>
+                  </div>
+                  <div className="factor-desc">{f.description}</div>
+                  {f.category.startsWith('Hist') && f.details && (
+                    <div className="factor-stats">
+                      <div className="stat-pill">
+                        <span className="label">Found:</span> {f.details.total_flights} flights
+                      </div>
+                      <div className="stat-pill highlight">
+                        <span className="label">Result:</span> {f.details.cancellation_rate}% Cancelled
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            risk_score.factors.length > 0 ? (
+              <ul>
+                {risk_score.factors.map((f, i) => (
+                  <li key={i}>{f}</li>
+                ))}
+              </ul>
+            ) : (
+              <p style={{ color: '#64748b', fontStyle: 'italic' }}>No significant risk factors detected.</p>
+            )
+          )}
+        </div>
       </div>
-    </div>
+    </dialog>
   )
 }
 

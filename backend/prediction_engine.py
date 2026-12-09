@@ -44,132 +44,126 @@ class PredictionEngine:
         }
         self.history_db = HistoryDatabase()
 
+        # Persistent path for learned weights (/data on Fly.io so weights survive deploys)
+        default_weights_file = os.path.join(os.path.dirname(__file__), 'learned_weights.json')
+        if os.path.exists("/data"):
+            self.weights_path = "/data/learned_weights.json"
+            self._bundled_weights_path = default_weights_file
+        else:
+            self.weights_path = default_weights_file
+            self._bundled_weights_path = default_weights_file
+
         # Dynamic calibration: Automatically computed from actual performance
-        # Falls back to conservative default if insufficient data
         self.calibration_factor = self._compute_calibration_factor()
 
         # Load learned weights (dynamically adjusted based on feature importance)
         self.weights = self._load_learned_weights()
 
-        # Path to weights file
-        self.weights_path = os.path.join(os.path.dirname(__file__), 'learned_weights.json')
-
     def get_seasonal_baseline(self, date_obj):
         return self.seasonal_baselines.get(date_obj.month, 5)
+
+    def refresh_calibration(self):
+        """Recompute calibration factor dynamically from latest history."""
+        self.calibration_factor = self._compute_calibration_factor()
+        return self.calibration_factor
 
     def _compute_calibration_factor(self):
         """
         Dynamically compute calibration factor from historical performance.
-
-        This method analyzes past predictions vs actual outcomes to determine
-        how much we should adjust current predictions. The system automatically
-        adapts as more data becomes available.
-
-        Returns:
-            float: Calibration factor (0.0-1.0), or default conservative value
+        Uses raw_predicted_risk (uncalibrated) to avoid circular feedback loops,
+        and guards against incomplete cancellation logging by requiring >= 50 predictions
+        AND >= 5 actual recorded cancellations before adjusting strongly.
         """
         try:
             conn = self.history_db._get_conn()
             cursor = conn.cursor()
 
-            # Get predictions with known outcomes
             cursor.execute("""
                 SELECT
                     COUNT(*) as total,
-                    AVG(hl.predicted_risk) as avg_predicted,
+                    AVG(COALESCE(hl.raw_predicted_risk, hl.predicted_risk)) as avg_raw_predicted,
                     SUM(CASE WHEN hf.is_cancelled = 1 THEN 1 ELSE 0 END) as actual_cancelled
                 FROM history_log hl
                 JOIN historical_flights hf
-                    ON hl.number = hf.flight_number
-                    AND substr(hl.scheduled_time, 1, 10) = hf.flight_date
-                WHERE hl.predicted_risk IS NOT NULL
+                    ON (hl.flight_id = hf.flight_id OR (hl.number = hf.flight_number AND substr(hl.scheduled_time, 1, 10) = hf.flight_date))
+                WHERE COALESCE(hl.raw_predicted_risk, hl.predicted_risk) IS NOT NULL
             """)
 
             row = cursor.fetchone()
             conn.close()
 
             if not row or row[0] is None:
-                # No data available - use conservative default
-                return 0.5
+                return 0.85
 
             total, avg_predicted, actual_cancelled = row
+            actual_cancelled = actual_cancelled or 0
 
-            # Need at least 30 predictions for reliable calibration
-            if total < 30:
-                return 0.5  # Conservative default
+            # Require both sufficient volume AND actual cancellations recorded so missing
+            # cancellation data doesn't crush calibration down to 0.3
+            if total < 50 or actual_cancelled < 5:
+                return 0.85
 
-            # Calculate actual cancellation rate
             actual_rate = (actual_cancelled / total) * 100 if total > 0 else 0
+            if not avg_predicted or avg_predicted <= 0:
+                return 0.85
 
-            # If we have no actual cancellations, be very conservative
-            if actual_cancelled == 0:
-                # We're over-predicting, but don't know by how much
-                # Scale down significantly but not too aggressively
-                return 0.3
-
-            # Calculate ideal calibration factor
-            # If avg_predicted = 12% and actual_rate = 1%, factor = 1/12 ≈ 0.083
-            if avg_predicted > 0:
-                ideal_factor = actual_rate / avg_predicted
-            else:
-                return 0.5
-
-            # Apply bounds to prevent extreme adjustments
-            # Minimum: 0.1 (don't scale down more than 90%)
-            # Maximum: 2.0 (don't scale up more than 2x)
-            calibration_factor = max(0.1, min(2.0, ideal_factor))
-
-            # Add safety margin: Never go below actual rate
-            # If we're currently over-predicting, be conservative
-            if calibration_factor < 0.5:
-                # Gradually approach the ideal, don't jump there immediately
-                # This prevents overcorrection from limited data
-                calibration_factor = 0.5 + (calibration_factor - 0.5) * 0.5
-
-            return calibration_factor
+            ideal_factor = actual_rate / avg_predicted
+            # Clamp to safe bounds [0.55, 1.5] so genuine severe-weather alerts remain actionable
+            calibration_factor = max(0.55, min(1.5, ideal_factor))
+            return round(calibration_factor, 3)
 
         except Exception as e:
-            # If anything goes wrong, fall back to conservative default
             logger.warning(f"Error computing calibration factor: {e}")
-            return 0.5
+            return 0.85
 
     def _load_learned_weights(self):
         """
-        Load learned weights from JSON file.
-        Falls back to default weights if file doesn't exist or is invalid.
-
-        Returns:
-            dict: Weights configuration with adjustment factors
+        Load learned weights from persistent /data/learned_weights.json or bundled file.
+        Merges missing categories from defaults cleanly.
         """
-        try:
-            weights_path = os.path.join(os.path.dirname(__file__), 'learned_weights.json')
+        defaults = self._get_default_weights()
+        candidates = [self.weights_path]
+        if getattr(self, '_bundled_weights_path', None) and self._bundled_weights_path != self.weights_path:
+            candidates.append(self._bundled_weights_path)
 
-            if os.path.exists(weights_path):
-                with open(weights_path, 'r') as f:
-                    weights_config = json.load(f)
-                    logger.info(f"Loaded learned weights (version {weights_config.get('version', 0)}, "
-                               f"{weights_config.get('training_data_size', 0)} training samples)")
-                    return weights_config['weights']
-            else:
-                logger.info("No learned weights file found, using default weights")
-                return self._get_default_weights()
+        for path in candidates:
+            try:
+                if os.path.exists(path):
+                    with open(path, 'r') as f:
+                        weights_config = json.load(f)
+                        loaded = weights_config.get('weights', {})
+                        merged = defaults.copy()
+                        for k, v in loaded.items():
+                            if isinstance(v, dict) and k in merged:
+                                merged[k] = {**merged[k], **v}
+                            else:
+                                merged[k] = v
+                        logger.info(
+                            f"Loaded learned weights from {path} (version {weights_config.get('version', 0)}, "
+                            f"{weights_config.get('training_data_size', 0)} training samples)"
+                        )
+                        return merged
+            except Exception as e:
+                logger.warning(f"Error loading learned weights from {path}: {e}")
 
-        except Exception as e:
-            logger.warning(f"Error loading learned weights: {e}, using defaults")
-            return self._get_default_weights()
+        logger.info("No learned weights file found, using default weights")
+        return defaults
 
     def _get_default_weights(self):
         """
-        Get default weight configuration (original hardcoded values).
-
-        Returns:
-            dict: Default weights with adjustment_factor = 1.0
+        Get default weight configuration.
         """
         return {
             "visibility": {
                 "critical": 60,
                 "low": 40,
                 "reduced": 15,
+                "adjustment_factor": 1.0
+            },
+            "ceiling": {
+                "below_minimums": 55,
+                "lifr": 35,
+                "ifr": 15,
                 "adjustment_factor": 1.0
             },
             "crosswind": {
@@ -593,18 +587,88 @@ class PredictionEngine:
 
     # ===== MULTI-AIRPORT WEATHER METHODS =====
 
-    def calculate_risk_multi_airport(self, flight, puw_weather, origin_weather, dest_weather):
+    def _has_adverse_weather_signal(self, weather):
+        """True only when weather contains at least one meaningful adverse condition."""
+        if not weather:
+            return False
+        vis = weather.get('visibility_miles')
+        ceil = weather.get('ceiling_ft')
+        wind = weather.get('wind_speed_knots')
+        gust = weather.get('wind_gust_knots')
+        temp = weather.get('temperature_f')
+        precip = weather.get('precipitation_in')
+        snow = weather.get('snow_depth_in')
+        eff_wind = gust if gust is not None else wind
+
+        return (
+            (vis is not None and vis < 3.0)
+            or (ceil is not None and ceil < 1000)
+            or (eff_wind is not None and eff_wind > 20)
+            or (temp is not None and temp < 32)
+            or (precip is not None and precip > 0.1)
+            or (snow is not None and snow > 1.0)
+        )
+
+    def determine_active_runway(self, wind_speed, wind_direction, airport_code="KPUW"):
         """
-        Calculate flight cancellation risk using weather from all relevant airports.
+        Determine likely active runway & approach minimums at KPUW from wind vector.
+        RWY 05 (050°) has precision ILS (~200 ft / 0.5 SM minimums);
+        RWY 23 (230°) uses RNAV/GPS (~350 ft / 0.75 SM minimums) when RWY 05 tailwind > 8 kt.
+        """
+        if airport_code != "KPUW":
+            return None
 
-        Args:
-            flight: Flight dict with origin, destination, type, scheduled_time
-            puw_weather: Weather dict for KPUW
-            origin_weather: Weather dict for origin airport
-            dest_weather: Weather dict for destination airport
+        if wind_speed is None or wind_direction is None or wind_speed < 3:
+            return {
+                "runway": "05",
+                "approach": "ILS",
+                "min_ceiling_ft": 200,
+                "min_vis_mi": 0.5,
+                "headwind_kt": round(wind_speed, 1) if wind_speed is not None else 0.0,
+                "crosswind_kt": 0.0,
+            }
 
-        Returns:
-            RiskScore object with multi-airport analysis
+        angle_diff = abs(wind_direction - 50)
+        if angle_diff > 180:
+            angle_diff = 360 - angle_diff
+        headwind_05 = wind_speed * math.cos(math.radians(angle_diff))
+        crosswind = abs(wind_speed * math.sin(math.radians(angle_diff)))
+
+        if headwind_05 < -8.0:
+            # Tailwind > 8 kt on RWY 05 forces RWY 23 RNAV
+            return {
+                "runway": "23",
+                "approach": "RNAV (GPS)",
+                "min_ceiling_ft": 350,
+                "min_vis_mi": 0.75,
+                "headwind_kt": round(-headwind_05, 1),
+                "crosswind_kt": round(crosswind, 1),
+            }
+
+        return {
+            "runway": "05",
+            "approach": "ILS",
+            "min_ceiling_ft": 200,
+            "min_vis_mi": 0.5,
+            "headwind_kt": round(headwind_05, 1),
+            "crosswind_kt": round(crosswind, 1),
+        }
+
+    def calculate_risk_multi_airport(
+        self,
+        flight,
+        puw_weather,
+        origin_weather,
+        dest_weather,
+        inbound_alert=None,
+        inbound_risk_score=None,
+        puw_trend=None,
+        pirep_summary=None,
+    ):
+        """
+        Calculate flight cancellation risk using weather from all relevant airports,
+        runway-specific minimums, 3h Palouse trends, nearby PIREPs, learned weights,
+        and inbound aircraft status.
         """
         score = 0
         factors = []
@@ -614,6 +678,9 @@ class PredictionEngine:
             "puw_weather_score": 0,
             "origin_weather_score": 0,
             "dest_weather_score": 0,
+            "inbound_impact": 0,
+            "trend_impact": 0,
+            "pirep_impact": 0,
             "history_adjustment": 0,
             "final_score": 0
         }
@@ -639,31 +706,52 @@ class PredictionEngine:
                     "details": {"month": dt.strftime('%B'), "baseline": baseline}
                 })
 
-        # 2. PUW Weather Score
-        puw_score = self._score_airport_weather(puw_weather, "KPUW", flight.get('type'))
+        # 2. PUW Weather Score (with runway-specific ILS/RNAV minimums)
+        runway_info = self.determine_active_runway(
+            puw_weather.get('wind_gust_knots') if (puw_weather and puw_weather.get('wind_gust_knots') is not None) else (puw_weather.get('wind_speed_knots') if puw_weather else None),
+            puw_weather.get('wind_direction') if puw_weather else None,
+            "KPUW"
+        )
+        puw_score = self._score_airport_weather(puw_weather, "KPUW", flight.get('type'), runway_info=runway_info)
         if puw_score > 0:
             score += puw_score
-            breakdown["puw_weather_score"] = puw_score
-            factors.append(f"PUW: {self._describe_weather(puw_weather)}")
+            breakdown["puw_weather_score"] = round(puw_score, 1)
+            puw_desc = self._describe_weather(puw_weather, "KPUW")
+            if runway_info and runway_info["runway"] == "23":
+                vis_val = puw_weather.get('visibility_miles') if puw_weather else None
+                ceil_val = puw_weather.get('ceiling_ft') if puw_weather else None
+                if (ceil_val is not None and ceil_val <= 600) or (vis_val is not None and vis_val <= 1.5):
+                    puw_desc += " (RWY 23 RNAV active — higher minimums)"
+            factors.append(f"PUW: {puw_desc} (+{int(round(puw_score))}%)")
+            detailed_factors.append({
+                "category": "PUW Weather",
+                "description": f"KPUW conditions: {puw_desc}",
+                "details": {
+                    "airport": "KPUW",
+                    "conditions": puw_desc,
+                    "runway": f"RWY {runway_info['runway']} ({runway_info['approach']})" if runway_info else None,
+                    "impact": f"+{int(round(puw_score))}%"
+                }
+            })
 
         # 3. Origin Weather Score (critical for arrivals)
         if flight.get('type') == 'arrival' and origin_weather:
             origin_code = flight.get('origin', 'Unknown')
             origin_score = self._score_airport_weather(origin_weather, origin_code, 'departure')
 
-            if origin_score > 20:
-                # Weight origin weather heavily for arrivals (70%)
+            if origin_score > 15:
                 weighted_score = origin_score * 0.7
                 score += weighted_score
-                breakdown["origin_weather_score"] = weighted_score
-                factors.append(f"{origin_code}: {self._describe_weather(origin_weather)} +{int(weighted_score)}%")
+                breakdown["origin_weather_score"] = round(weighted_score, 1)
+                origin_desc = self._describe_weather(origin_weather, origin_code)
+                factors.append(f"{origin_code}: {origin_desc} (+{int(round(weighted_score))}%)")
                 detailed_factors.append({
                     "category": "Origin Weather",
                     "description": f"{origin_code} weather affecting departure",
                     "details": {
                         "airport": origin_code,
-                        "conditions": self._describe_weather(origin_weather),
-                        "impact": f"+{int(weighted_score)}%"
+                        "conditions": origin_desc,
+                        "impact": f"+{int(round(weighted_score))}%"
                     }
                 })
 
@@ -672,54 +760,88 @@ class PredictionEngine:
             dest_code = flight.get('destination', 'Unknown')
             dest_score = self._score_airport_weather(dest_weather, dest_code, 'arrival')
 
-            if dest_score > 20:
-                # Weight destination weather moderately for departures (60%)
+            if dest_score > 15:
                 weighted_score = dest_score * 0.6
                 score += weighted_score
-                breakdown["dest_weather_score"] = weighted_score
-                factors.append(f"{dest_code}: {self._describe_weather(dest_weather)} +{int(weighted_score)}%")
+                breakdown["dest_weather_score"] = round(weighted_score, 1)
+                dest_desc = self._describe_weather(dest_weather, dest_code)
+                factors.append(f"{dest_code}: {dest_desc} (+{int(round(weighted_score))}%)")
                 detailed_factors.append({
                     "category": "Destination Weather",
                     "description": f"{dest_code} weather affecting arrival",
                     "details": {
                         "airport": dest_code,
-                        "conditions": self._describe_weather(dest_weather),
-                        "impact": f"+{int(weighted_score)}%"
+                        "conditions": dest_desc,
+                        "impact": f"+{int(round(weighted_score))}%"
                     }
                 })
 
-        # 5. Historical Matching (Separate PUW and Origin/Dest matching)
-        # Match PUW weather independently
-        puw_total, puw_cancelled = self.history_db.find_similar_flights(
-            visibility=puw_weather.get('visibility_miles') if puw_weather else None,
-            wind=puw_weather.get('wind_speed_knots') if puw_weather else None,
-            temp=puw_weather.get('temperature_f') if puw_weather else None
-        )
+        # 5. Inbound Aircraft Risk Propagation (for departures)
+        if inbound_alert:
+            alert_lower = inbound_alert.lower()
+            if 'cancel' in alert_lower or 'divert' in alert_lower:
+                impact = max(0, 88 - score)
+                score = max(score, 88)
+                breakdown["inbound_impact"] = round(impact, 1)
+                factors.append(inbound_alert)
+                detailed_factors.append({
+                    "category": "Inbound Aircraft",
+                    "description": inbound_alert,
+                    "details": {"impact": f"+{int(round(impact))}%"}
+                })
+            elif 'delay' in alert_lower:
+                impact = 18
+                score += impact
+                breakdown["inbound_impact"] = impact
+                factors.append(inbound_alert)
+                detailed_factors.append({
+                    "category": "Inbound Aircraft",
+                    "description": inbound_alert,
+                    "details": {"impact": "+18%"}
+                })
+        elif inbound_risk_score is not None and inbound_risk_score >= 40:
+            impact = round((inbound_risk_score - 25) * 0.35, 1)
+            if impact > 0:
+                score += impact
+                breakdown["inbound_impact"] = impact
+                desc = f"Inbound aircraft faces elevated risk ({int(round(inbound_risk_score))}%)"
+                factors.append(desc)
+                detailed_factors.append({
+                    "category": "Inbound Aircraft",
+                    "description": desc,
+                    "details": {"impact": f"+{int(round(impact))}%"}
+                })
 
-        # Match origin/destination weather independently
+        # 6. Historical Matching (ONLY when adverse conditions exist, and with conservative shrinkage)
+        puw_total, puw_cancelled = 0, 0
+        if self._has_adverse_weather_signal(puw_weather):
+            puw_total, puw_cancelled = self.history_db.find_similar_flights(
+                visibility=puw_weather.get('visibility_miles') if puw_weather else None,
+                wind=puw_weather.get('wind_speed_knots') if puw_weather else None,
+                temp=puw_weather.get('temperature_f') if puw_weather else None
+            )
+
         other_total, other_cancelled = 0, 0
-        if flight.get('type') == 'arrival' and origin_weather:
+        if flight.get('type') == 'arrival' and self._has_adverse_weather_signal(origin_weather):
             other_total, other_cancelled = self.history_db.find_similar_flights_multi_airport(
-                puw_weather=None,  # Don't match PUW again
+                puw_weather=None,
                 origin_weather=origin_weather,
                 dest_weather=None,
                 flight_type='arrival'
             )
-        elif flight.get('type') == 'departure' and dest_weather:
+        elif flight.get('type') == 'departure' and self._has_adverse_weather_signal(dest_weather):
             other_total, other_cancelled = self.history_db.find_similar_flights_multi_airport(
-                puw_weather=None,  # Don't match PUW again
+                puw_weather=None,
                 origin_weather=None,
                 dest_weather=dest_weather,
                 flight_type='departure'
             )
 
-        # Combine both historical signals
         historical_signals = []
-
-        if puw_total >= 10:
+        if puw_total >= 15 and (puw_cancelled > 0 or puw_total <= 250):
             puw_hist_prob = (puw_cancelled / puw_total) * 100
             historical_signals.append(puw_hist_prob)
-            desc = f"PUW History: {int(puw_hist_prob)}% cancelled in similar conditions ({puw_cancelled}/{puw_total})"
+            desc = f"PUW History: {int(round(puw_hist_prob))}% cancelled in similar conditions ({puw_cancelled}/{puw_total})"
             factors.append(desc)
             detailed_factors.append({
                 "category": "Historical - PUW",
@@ -727,15 +849,15 @@ class PredictionEngine:
                 "details": {
                     "total_flights": puw_total,
                     "cancelled_flights": puw_cancelled,
-                    "cancellation_rate": int(puw_hist_prob)
+                    "cancellation_rate": round(puw_hist_prob, 1)
                 }
             })
 
-        if other_total >= 5:
+        if other_total >= 15 and (other_cancelled > 0 or other_total <= 250):
             other_hist_prob = (other_cancelled / other_total) * 100
             historical_signals.append(other_hist_prob)
             airport_name = flight.get('origin') if flight.get('type') == 'arrival' else flight.get('destination')
-            desc = f"{airport_name} History: {int(other_hist_prob)}% cancelled in similar conditions ({other_cancelled}/{other_total})"
+            desc = f"{airport_name} History: {int(round(other_hist_prob))}% cancelled in similar conditions ({other_cancelled}/{other_total})"
             factors.append(desc)
             detailed_factors.append({
                 "category": f"Historical - {airport_name}",
@@ -743,50 +865,117 @@ class PredictionEngine:
                 "details": {
                     "total_flights": other_total,
                     "cancelled_flights": other_cancelled,
-                    "cancellation_rate": int(other_hist_prob)
+                    "cancellation_rate": round(other_hist_prob, 1)
                 }
             })
 
-        # Blend with historical data if we have signals
-        if historical_signals:
+        # 5b. Near-term 3-hour PUW Trend & Nearby PIREPs (ONLY within next 4 hours)
+        is_near_term = False
+        if dt is not None:
+            dt_utc = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+            hours_until = (dt_utc - datetime.now(timezone.utc)).total_seconds() / 3600.0
+            is_near_term = -0.5 <= hours_until <= 4.0
+
+        if is_near_term and puw_trend:
+            trend_pts = 0
+            trend_msgs = []
+            vis_delta = puw_trend.get('vis_delta_mi') or 0
+            latest_vis = puw_trend.get('latest_vis')
+            ceil_delta = puw_trend.get('ceiling_delta_ft') or 0
+            latest_ceil = puw_trend.get('latest_ceiling_ft')
+            fog_risk = bool(puw_trend.get('fog_risk'))
+            latest_temp = puw_trend.get('latest_temp_f')
+
+            if (vis_delta <= -2.0 and latest_vis is not None and latest_vis < 5.0) or (
+                ceil_delta <= -800 and latest_ceil is not None and latest_ceil < 1500
+            ):
+                trend_pts += 12
+                trend_msgs.append(puw_trend.get('summary') or "PUW weather deteriorating rapidly")
+
+            if fog_risk and latest_temp is not None and latest_temp <= 38:
+                trend_pts += 15
+                trend_msgs.append(f"Palouse fog forming (dewpoint spread {puw_trend.get('latest_spread_f')}°F)")
+
+            if trend_pts > 0:
+                score += trend_pts
+                breakdown["trend_impact"] = trend_pts
+                desc = " · ".join(trend_msgs)
+                factors.append(f"Trend: {desc} (+{trend_pts}%)")
+                detailed_factors.append({
+                    "category": "Weather Trend",
+                    "description": desc,
+                    "details": {"impact": f"+{trend_pts}%"}
+                })
+
+        if is_near_term and pirep_summary:
+            pirep_pts = 0
+            pirep_msgs = []
+            max_icg = pirep_summary.get('max_icing', 'none')
+            max_tb = pirep_summary.get('max_turbulence', 'none')
+            poor_brk = bool(pirep_summary.get('poor_braking'))
+
+            if max_icg == 'severe':
+                pirep_pts += 25
+                pirep_msgs.append("Severe icing PIREP near PUW")
+            elif max_icg == 'moderate':
+                pirep_pts += 15
+                pirep_msgs.append("Moderate icing PIREP near PUW")
+
+            if max_tb == 'severe':
+                pirep_pts += 15
+                pirep_msgs.append("Severe low-level turbulence PIREP")
+            if poor_brk:
+                pirep_pts += 15
+                pirep_msgs.append("Poor/Nil runway braking PIREP")
+
+            if pirep_pts > 0:
+                score += pirep_pts
+                breakdown["pirep_impact"] = pirep_pts
+                desc = " · ".join(pirep_msgs)
+                factors.append(f"PIREP: {desc} (+{pirep_pts}%)")
+                detailed_factors.append({
+                    "category": "Pilot Reports",
+                    "description": desc,
+                    "details": {"impact": f"+{pirep_pts}%"}
+                })
+
+        # Conservative Bayesian blend: max 25% weight to historical rate so an active LIFR storm
+        # is never crushed down to "Low" by sparse cancellation history
+        if historical_signals and any(s > 0 for s in historical_signals):
             avg_hist_prob = sum(historical_signals) / len(historical_signals)
-            new_score = (score + avg_hist_prob) / 2
-            breakdown["history_adjustment"] = new_score - score
+            new_score = (score * 0.75) + (avg_hist_prob * 0.25)
+            breakdown["history_adjustment"] = round(new_score - score, 1)
             score = new_score
 
-        # Cap score
+        # Cap raw score
         score = min(score, 99)
         score = max(score, 0)
-        breakdown["final_score"] = score
+        breakdown["final_score"] = round(score, 1)
 
-        # Apply calibration (learned from historical performance)
-        # This adjusts predictions based on actual cancellation rates
+        # Apply calibration unless inbound cancellation already forced high certainty
         raw_score = score
-        score = self.apply_calibration(score)
-        breakdown["calibrated_score"] = score
-        breakdown["calibration_adjustment"] = score - raw_score
+        if breakdown["inbound_impact"] >= 50:
+            calibrated = raw_score
+        else:
+            calibrated = self.apply_calibration(raw_score)
+        breakdown["calibrated_score"] = round(calibrated, 1)
+        breakdown["calibration_adjustment"] = round(calibrated - raw_score, 1)
 
         # Determine Level (using calibrated score)
-        if score >= 70:
+        if calibrated >= 70:
             level = "High"
-        elif score >= 40:
+        elif calibrated >= 40:
             level = "Medium"
         else:
             level = "Low"
 
-        return RiskScore(score, factors, level, breakdown, detailed_factors)
+        return RiskScore(calibrated, factors, level, breakdown, detailed_factors)
 
-    def _score_airport_weather(self, weather, airport_code, operation_type):
+    def _score_airport_weather(self, weather, airport_code, operation_type, runway_info=None):
         """
-        Score weather conditions at a specific airport using comprehensive weather data.
-
-        Args:
-            weather: Weather dict with comprehensive fields
-            airport_code: ICAO code
-            operation_type: 'arrival' or 'departure'
-
-        Returns:
-            Weather score (0-100)
+        Score weather conditions at a specific airport using comprehensive aviation weather data
+        (including runway-specific ceiling/visibility minimums, flight_category, wind shear,
+        freezing fog, and learned weights).
         """
         if not weather:
             return 0
@@ -796,104 +985,147 @@ class PredictionEngine:
         wind = weather.get('wind_speed_knots')
         wind_dir = weather.get('wind_direction')
         wind_gust = weather.get('wind_gust_knots')
+        wind_shear = weather.get('wind_shear_kts')
         temp = weather.get('temperature_f')
+        spread_f = weather.get('temp_dewpoint_spread_f')
         precip = weather.get('precipitation_in')
         snow_depth = weather.get('snow_depth_in')
         cloud_cover = weather.get('cloud_cover_pct')
+        ceiling_ft = weather.get('ceiling_ft')
         humidity = weather.get('humidity_pct')
-        conditions = weather.get('conditions', '')
+        conditions = (weather.get('conditions') or '').lower()
 
-        # Visibility scoring
+        vis_factor = self.weights.get('visibility', {}).get('adjustment_factor', 1.0)
+        ceil_weights = self.weights.get('ceiling', {"below_minimums": 55, "lifr": 35, "ifr": 15, "adjustment_factor": 1.0})
+        ceil_factor = ceil_weights.get('adjustment_factor', 1.0)
+        cross_factor = self.weights.get('crosswind', {}).get('adjustment_factor', 1.0)
+        wind_factor = self.weights.get('wind', {}).get('adjustment_factor', 1.0)
+        icing_factor = self.weights.get('icing', {}).get('adjustment_factor', 1.0)
+
+        min_ceil = runway_info['min_ceiling_ft'] if runway_info else 200
+        min_vis = runway_info['min_vis_mi'] if runway_info else 0.5
+
+        # Visibility scoring (runway-minimums aware)
         if vis is not None:
-            if vis < 0.5:
-                score += 60
+            if vis < min_vis:
+                score += int(self.weights['visibility']['critical'] * vis_factor)
             elif vis < 1.0:
-                score += 40
+                score += int(self.weights['visibility']['low'] * vis_factor)
             elif vis < 3.0:
-                score += 15
+                score += int(self.weights['visibility']['reduced'] * vis_factor)
 
-        # Wind gusts are more important than sustained winds for landing/takeoff safety
+        # Ceiling / Cloud base scoring (RWY 05 ILS 200ft vs RWY 23 RNAV 350ft)
+        if ceiling_ft is not None:
+            if ceiling_ft <= min_ceil:
+                score += int(ceil_weights['below_minimums'] * ceil_factor)
+            elif ceiling_ft < 500:
+                score += int(ceil_weights['lifr'] * ceil_factor)
+            elif ceiling_ft < 1000:
+                score += int(ceil_weights['ifr'] * ceil_factor)
+            elif ceiling_ft <= 1500 and vis is not None and vis < 3.0:
+                score += 8
+
+        # Extra risk when RWY 23 RNAV is forced in low-ceiling/visibility (loses RWY 05 ILS)
+        if runway_info and runway_info.get('runway') == '23':
+            if (ceiling_ft is not None and ceiling_ft <= 600) or (vis is not None and vis <= 1.5):
+                score += 10
+
+        # Wind gusts are more critical than sustained winds for landing/takeoff safety
         effective_wind = wind_gust if wind_gust is not None else wind
 
-        # Crosswind scoring (use gusts if available)
+        # Crosswind scoring
         crosswind = self.calculate_crosswind(effective_wind, wind_dir, airport_code)
         if crosswind is not None:
             if crosswind > 25:
-                score += 50
+                score += int(self.weights['crosswind']['extreme'] * cross_factor)
             elif crosswind > 15:
-                score += 30
+                score += int(self.weights['crosswind']['high'] * cross_factor)
             elif crosswind > 10:
-                score += 10
+                score += int(self.weights['crosswind']['moderate'] * cross_factor)
         elif effective_wind is not None:
-            # Fallback to total wind if no direction
             if effective_wind > 40:
-                score += 50
+                score += int(self.weights['wind']['extreme'] * wind_factor)
             elif effective_wind > 30:
-                score += 30
+                score += int(self.weights['wind']['high'] * wind_factor)
             elif effective_wind > 20:
-                score += 10
+                score += int(self.weights['wind']['breezy'] * wind_factor)
 
-        # Snow on runway - critical for operations
+        # Low-level wind shear from TAF
+        if wind_shear is not None and wind_shear >= 30:
+            score += 15
+
+        # Snow on runway
         if snow_depth is not None and snow_depth > 0:
             if snow_depth > 6:
-                score += 40  # Major runway contamination
+                score += 40
             elif snow_depth > 3:
-                score += 25  # Moderate contamination
+                score += 25
             elif snow_depth > 1:
-                score += 15  # Light contamination
+                score += 15
 
-        # Active precipitation - adds to risk
+        # Active precipitation
         if precip is not None and precip > 0:
             if temp is not None and temp < 32:
-                # Freezing precipitation (snow, ice)
                 if precip > 0.3:
-                    score += 30  # Heavy freezing precip
+                    score += 30
                 elif precip > 0.1:
-                    score += 20  # Moderate freezing precip
+                    score += 20
                 else:
-                    score += 10  # Light freezing precip
+                    score += 10
             else:
-                # Rain (less severe but still impacts operations)
                 if precip > 0.5:
-                    score += 15  # Heavy rain
+                    score += 15
                 elif precip > 0.1:
-                    score += 8   # Moderate rain
+                    score += 8
 
-        # Cloud cover / ceiling (VFR vs IFR)
-        # Low clouds combined with poor visibility = IFR conditions
-        if cloud_cover is not None and cloud_cover > 90 and vis is not None and vis < 5:
-            score += 10  # IFR conditions
+        # Cloud cover / ceiling fallback when METAR/TAF ceiling unavailable
+        if ceiling_ft is None and cloud_cover is not None and cloud_cover > 90 and vis is not None and vis < 5:
+            score += 10
 
-        # Icing risk (freezing temp + high humidity + precipitation)
-        if temp is not None and temp < 32:
+        # Freezing fog / Icing risk (major PUW winter cancellation trigger)
+        is_freezing_fog = (
+            temp is not None and temp <= 33 and (
+                'fog' in conditions or 'freezing' in conditions
+                or (vis is not None and vis < 1.5 and spread_f is not None and spread_f <= 3.0)
+            )
+        )
+        if is_freezing_fog:
+            score += int(self.weights['icing']['base'] * icing_factor)
+        elif temp is not None and temp < 32:
             if humidity is not None and humidity > 80 and precip is not None and precip > 0:
-                score += 20  # High icing risk
-            elif 'snow' in conditions.lower() or 'ice' in conditions.lower() or 'freezing' in conditions.lower():
-                score += 15  # Icing conditions reported
+                score += int(20 * icing_factor)
+            elif 'snow' in conditions or 'ice' in conditions or 'freezing' in conditions:
+                score += int(15 * icing_factor)
 
         return score
 
-    def _describe_weather(self, weather):
+    def _describe_weather(self, weather, airport_code="KPUW"):
         """
-        Generate human-readable weather description using comprehensive data.
-
-        Args:
-            weather: Weather dict with comprehensive fields
-
-        Returns:
-            String description
+        Generate human-readable weather description matching all risk-contributing factors
+        (never returns 'Good conditions' when crosswind/ceiling/wind-shear triggers fired).
         """
         if not weather:
             return "No data"
 
         parts = []
         vis = weather.get('visibility_miles')
+        ceiling_ft = weather.get('ceiling_ft')
+        flt_cat = weather.get('flight_category')
         wind = weather.get('wind_speed_knots')
+        wind_dir = weather.get('wind_direction')
         wind_gust = weather.get('wind_gust_knots')
+        wind_shear = weather.get('wind_shear_kts')
         temp = weather.get('temperature_f')
         snow_depth = weather.get('snow_depth_in')
         precip = weather.get('precipitation_in')
         conditions = weather.get('conditions', '')
+
+        # Ceiling / Flight Category
+        if ceiling_ft is not None and ceiling_ft < 1000:
+            cat_label = flt_cat or ("LIFR" if ceiling_ft < 500 else "IFR")
+            parts.append(f"{cat_label} ceiling {ceiling_ft}ft")
+        elif ceiling_ft is not None and ceiling_ft <= 1500 and vis is not None and vis < 3.0:
+            parts.append(f"Low ceiling {ceiling_ft}ft")
 
         # Visibility
         if vis is not None:
@@ -902,11 +1134,18 @@ class PredictionEngine:
             elif vis < 3.0:
                 parts.append(f"Reduced visibility ({vis:.1f}mi)")
 
-        # Wind (prefer gusts if available)
-        if wind_gust is not None and wind_gust > 20 and wind is not None:
+        # Wind & Crosswind
+        effective_wind = wind_gust if wind_gust is not None else wind
+        crosswind = self.calculate_crosswind(effective_wind, wind_dir, airport_code)
+        if crosswind is not None and crosswind > 10:
+            parts.append(f"Crosswind {crosswind:.0f}kt")
+        elif wind_gust is not None and wind_gust > 15 and wind is not None:
             parts.append(f"Gusty winds ({wind:.0f}kt gusting {wind_gust:.0f}kt)")
         elif wind is not None and wind > 20:
             parts.append(f"High wind ({wind:.0f}kt)")
+
+        if wind_shear is not None and wind_shear >= 30:
+            parts.append(f"Wind shear {wind_shear}kt")
 
         # Snow depth
         if snow_depth is not None and snow_depth > 0:
@@ -924,7 +1163,7 @@ class PredictionEngine:
             parts.append(f"Freezing ({temp:.0f}°F)")
 
         # Conditions text (if notable)
-        if conditions and any(word in conditions.lower() for word in ['storm', 'thunder', 'heavy', 'ice', 'fog']):
+        if conditions and any(word in conditions.lower() for word in ['storm', 'thunder', 'heavy', 'ice', 'fog', 'freezing']):
             parts.append(conditions)
 
         if not parts:

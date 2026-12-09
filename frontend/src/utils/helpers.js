@@ -139,6 +139,12 @@ export const formatMultiAirportWeather = (flight) => {
       parts.push(`${Math.round(effectiveWind)}kn`)
     }
 
+    // Surface ceiling/flight category when IFR or LIFR
+    if (weather.ceiling_ft != null && weather.ceiling_ft < 1000) {
+      const cat = weather.flight_category || (weather.ceiling_ft < 500 ? 'LIFR' : 'IFR')
+      parts.push(`${cat} ${weather.ceiling_ft}ft`)
+    }
+
     return parts.length > 0 ? parts.join(' · ') : '✓'
   }
 
@@ -147,10 +153,11 @@ export const formatMultiAirportWeather = (flight) => {
     if (!weather) return false
     // Check gusts preferentially, then sustained winds
     const effectiveWind = weather.wind_gust_knots || weather.wind_speed_knots
-    return (weather.visibility_miles && weather.visibility_miles < 3) ||
-           (effectiveWind && effectiveWind > 25) ||
-           (weather.snow_depth_in && weather.snow_depth_in > 3) ||
-           (weather.precipitation_in && weather.precipitation_in > 0.2)
+    return (weather.visibility_miles != null && weather.visibility_miles < 3) ||
+           (weather.ceiling_ft != null && weather.ceiling_ft < 1000) ||
+           (effectiveWind != null && effectiveWind > 25) ||
+           (weather.snow_depth_in != null && weather.snow_depth_in > 3) ||
+           (weather.precipitation_in != null && weather.precipitation_in > 0.2)
   }
 
   const puwDisplay = formatCompact(puwWeather)

@@ -4,7 +4,7 @@ const formatDate = (dateStr) => {
     // Handle "2025-12-04 13:45Z" or "2025-06-06"
     const date = new Date(dateStr.replace("Z", ""))
     return date.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })
-  } catch (e) {
+  } catch {
     return dateStr
   }
 }
@@ -59,11 +59,11 @@ export function HowItWorksPage({ historyRange }) {
             </p>
             <ul style={{ margin: '0 0 12px 0', paddingLeft: '20px', color: 'var(--text-secondary)', fontSize: '0.9rem', lineHeight: '1.8' }}>
               <li><strong>Visibility</strong>: Critical &lt;0.5mi (+60 pts), Low &lt;1mi (+40 pts), Reduced &lt;3mi (+15 pts)</li>
-              <li><strong>Crosswind Component</strong>: Calculated using <strong>wind gusts</strong> (prioritized) and runway headings. >25kn: +50 pts, >15kn: +30 pts</li>
-              <li><strong>Snow Depth</strong>: >6" (+40 pts major contamination), >3" (+25 pts), >1" (+15 pts)</li>
-              <li><strong>Active Precipitation</strong>: Freezing precip >0.3" (+30 pts), rain >0.5" (+15 pts)</li>
-              <li><strong>Icing Risk</strong>: Temp &lt;32°F + Humidity >80% + Precipitation (+20 pts)</li>
-              <li><strong>IFR Conditions</strong>: Cloud cover >90% + visibility &lt;5mi (+10 pts)</li>
+              <li><strong>Crosswind Component</strong>: Calculated using <strong>wind gusts</strong> (prioritized) and runway headings. &gt;25kn: +50 pts, &gt;15kn: +30 pts</li>
+              <li><strong>Snow Depth</strong>: &gt;6&quot; (+40 pts major contamination), &gt;3&quot; (+25 pts), &gt;1&quot; (+15 pts)</li>
+              <li><strong>Active Precipitation</strong>: Freezing precip &gt;0.3&quot; (+30 pts), rain &gt;0.5&quot; (+15 pts)</li>
+              <li><strong>Icing Risk</strong>: Temp &lt;32°F + Humidity &gt;80% + Precipitation (+20 pts)</li>
+              <li><strong>IFR Conditions</strong>: Cloud cover &gt;90% + visibility &lt;5mi (+10 pts)</li>
             </ul>
             <p style={{ margin: '0 0 12px 0', color: 'var(--text-secondary)', fontSize: '0.9rem', lineHeight: '1.6' }}>
               <strong>Weather Weighting:</strong> PUW is always scored at 100%. For arrivals, origin weather is weighted at 70% (can't depart = no arrival). For departures, destination weather is weighted at 60% (can't land = no departure).

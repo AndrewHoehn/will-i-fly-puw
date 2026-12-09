@@ -270,6 +270,38 @@ export function AdminDashboardPage() {
         </div>
       </div>
 
+      {/* API Usage & Self-Improvement Status */}
+      {(stats.api_usage || stats.sync_status) && (
+        <div style={{
+          background: 'var(--card-bg)',
+          padding: '24px',
+          borderRadius: '12px',
+          border: '1px solid var(--border-color)',
+          marginBottom: '24px'
+        }}>
+          <h3 style={{ marginTop: 0, marginBottom: '16px' }}>
+            API Usage (Last 7 Days) &amp; Sync Cooldown Status
+          </h3>
+          {stats.sync_status && (
+            <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '16px', display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
+              <span>Quick Sync: <strong>{stats.sync_status.last_quick_sync || 'Never'}</strong></span>
+              <span>Full Sync: <strong>{stats.sync_status.last_full_sync || 'Never'}</strong></span>
+              <span>Calibration Factor: <strong>{stats.sync_status.calibration_factor}</strong></span>
+            </div>
+          )}
+          {stats.api_usage?.totals && (
+            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', marginBottom: '16px' }}>
+              {Object.entries(stats.api_usage.totals).map(([provider, count]) => (
+                <div key={provider} style={{ padding: '8px 14px', borderRadius: '8px', background: 'var(--bg)', border: '1px solid var(--border-color)' }}>
+                  <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{provider}</div>
+                  <div style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--primary)' }}>{count} calls</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Routes Breakdown */}
       <div style={{
         background: 'var(--card-bg)',

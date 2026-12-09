@@ -1,6 +1,8 @@
 import sqlite3
 import os
+import json
 import logging
+from datetime import datetime, timezone, timedelta
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +30,22 @@ class HistoryDatabase:
         self._init_db()
 
     def _get_conn(self):
-        return sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+        except Exception:
+            pass
+        return conn
+
+    def _ensure_columns(self, conn, table_name, columns_dict):
+        """Safely add missing columns via ALTER TABLE for backward-compatible migrations."""
+        cursor = conn.execute(f"PRAGMA table_info({table_name})")
+        existing = {row[1] for row in cursor.fetchall()}
+        for col_name, col_type in columns_dict.items():
+            if col_name not in existing:
+                conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}")
+                logger.info(f"Migrated {table_name}: added column {col_name} ({col_type})")
 
     def _init_db(self):
         """Creates the tables if they don't exist."""
@@ -131,6 +148,21 @@ class HistoryDatabase:
         );
         """
 
+        create_adsb_sql = """
+        CREATE TABLE IF NOT EXISTS adsb_sightings (
+            flight_ident TEXT NOT NULL,
+            hex TEXT,
+            reg TEXT,
+            seen_at TEXT NOT NULL,
+            lat REAL,
+            lon REAL,
+            alt_baro REAL,
+            ground_speed REAL,
+            event_type TEXT,
+            PRIMARY KEY (flight_ident, seen_at)
+        );
+        """
+
         create_index_sql = """
         CREATE INDEX IF NOT EXISTS idx_weather ON historical_flights (visibility_miles, wind_speed_knots);
         """
@@ -145,34 +177,53 @@ class HistoryDatabase:
                 conn.execute(create_active_sql)
                 conn.execute(create_metadata_sql)
                 conn.execute(create_history_log_sql)
+                conn.execute(create_adsb_sql)
                 conn.execute(create_index_sql)
                 conn.execute(create_active_time_index)
+
+                # Safe schema migrations for existing production DBs
+                self._ensure_columns(conn, "historical_flights", {
+                    "flight_id": "TEXT",
+                    "scheduled_time": "TEXT",
+                    "puw_ceiling_ft": "REAL",
+                    "puw_flight_category": "TEXT",
+                    "origin_ceiling_ft": "REAL",
+                    "dest_ceiling_ft": "REAL",
+                    "status_source": "TEXT",
+                    "raw_status": "TEXT"
+                })
+                self._ensure_columns(conn, "history_log", {
+                    "raw_predicted_risk": "REAL"
+                })
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_hist_flight_id ON historical_flights (flight_id)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_hist_date_num ON historical_flights (flight_date, flight_number)")
         except Exception as e:
             logger.error(f"Failed to init history DB: {e}")
 
     def get_daily_flight_counts(self, days_back=7):
         """
         Returns a dictionary of { 'YYYY-MM-DD': count } for the last N days.
-        Based on UTC scheduled time.
+        Checks both active_flights and historical_flights to prevent redundant gap backfills.
         """
         try:
             conn = self._get_conn()
             cursor = conn.cursor()
-            
-            # SQLite query to group by date (substr first 10 chars of ISO string)
-            # We look at active_flights
-            query = """
-            SELECT substr(scheduled_time_str, 1, 10) as day, COUNT(*) as count 
-            FROM active_flights 
-            WHERE scheduled_time_str >= date('now', ?) 
-            GROUP BY day
-            """
-            
-            cursor.execute(query, (f'-{days_back} days',))
-            rows = cursor.fetchall()
+
+            counts = {}
+            for table, col in [("active_flights", "scheduled_time_str"), ("historical_flights", "flight_date")]:
+                query = f"""
+                SELECT substr({col}, 1, 10) as day, COUNT(*) as count
+                FROM {table}
+                WHERE substr({col}, 1, 10) >= date('now', ?)
+                GROUP BY day
+                """
+                cursor.execute(query, (f'-{days_back} days',))
+                for day, cnt in cursor.fetchall():
+                    if day:
+                        counts[day] = max(counts.get(day, 0), cnt or 0)
+
             conn.close()
-            
-            return {row[0]: row[1] for row in rows if row[0]}
+            return counts
         except Exception as e:
             logger.error(f"Failed to get daily flight counts: {e}")
             return {}
@@ -259,21 +310,29 @@ class HistoryDatabase:
         Only counts flights that have actually occurred (not future flights).
         """
         try:
-            from datetime import datetime, timedelta
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=10.0)
             c = conn.cursor()
 
             # Calculate cutoff date (start of period)
-            cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
 
             # Only count flights up to today (exclude future flights)
-            today = datetime.now().strftime("%Y-%m-%d")
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
             c.execute("""
-                SELECT COUNT(DISTINCT flight_number || '-' || substr(flight_date, 1, 10)),
-                       SUM(CASE WHEN is_cancelled THEN 1 ELSE 0 END)
-                FROM historical_flights
-                WHERE substr(flight_date, 1, 10) >= ? AND substr(flight_date, 1, 10) <= ?
+                SELECT COUNT(*),
+                       SUM(CASE WHEN is_cancelled = 1 THEN 1 ELSE 0 END)
+                FROM (
+                    SELECT
+                        COALESCE(
+                            NULLIF(flight_id, ''),
+                            flight_number || '-' || substr(flight_date, 1, 10) || '-' || COALESCE(origin_airport, '') || '-' || COALESCE(dest_airport, '')
+                        ) as leg_key,
+                        MAX(is_cancelled) as is_cancelled
+                    FROM historical_flights
+                    WHERE substr(flight_date, 1, 10) >= ? AND substr(flight_date, 1, 10) <= ?
+                    GROUP BY leg_key
+                )
             """, (cutoff, today))
 
             row = c.fetchone()
@@ -394,42 +453,105 @@ class HistoryDatabase:
             logger.error(f"Failed to get metadata: {e}")
             return default
 
+    def increment_api_usage(self, provider, count=1):
+        """Track daily external API call counts in metadata table."""
+        try:
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            key = f"api_usage_{today}"
+            with self._get_conn() as conn:
+                cursor = conn.execute("SELECT value FROM metadata WHERE key = ?", (key,))
+                row = cursor.fetchone()
+                usage = json.loads(row[0]) if (row and row[0]) else {}
+                usage[provider] = int(usage.get(provider, 0)) + int(count)
+                conn.execute(
+                    "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+                    (key, json.dumps(usage))
+                )
+        except Exception as e:
+            logger.debug(f"Failed to increment API usage for {provider}: {e}")
+
+    def get_api_usage(self, days=7):
+        """Return API usage counts for the last N UTC days."""
+        result = []
+        totals = {}
+        try:
+            with self._get_conn() as conn:
+                for i in range(days):
+                    day = (datetime.now(timezone.utc) - timedelta(days=i)).strftime("%Y-%m-%d")
+                    key = f"api_usage_{day}"
+                    cursor = conn.execute("SELECT value FROM metadata WHERE key = ?", (key,))
+                    row = cursor.fetchone()
+                    counts = json.loads(row[0]) if (row and row[0]) else {}
+                    result.append({"date": day, "counts": counts, "total": sum(counts.values())})
+                    for prov, cnt in counts.items():
+                        totals[prov] = totals.get(prov, 0) + int(cnt)
+        except Exception as e:
+            logger.error(f"Failed to get API usage: {e}")
+        return {"days": result, "totals": totals}
+
     # History Log Management (for prediction tracking)
-    def log_prediction(self, flight, weather, risk_score):
+    def log_prediction(self, flight, weather, risk_score, allow_overwrite=True):
         """
         Logs a flight prediction to the history_log table.
+        Stores both calibrated predicted_risk and uncalibrated raw_predicted_risk.
+        Never overwrites an already-logged prediction once the flight's scheduled time has passed.
         """
         if not risk_score:
+            return
+
+        flight_id = flight.get('id')
+        if not flight_id:
             return
 
         insert_sql = """
         INSERT OR REPLACE INTO history_log (
             flight_id, number, scheduled_time, actual_time, status,
-            predicted_risk, predicted_level,
+            predicted_risk, predicted_level, raw_predicted_risk,
             weather_visibility, weather_wind, weather_temp, weather_code,
             timestamp
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
 
         try:
-            from datetime import datetime, timezone
-
-            # Extract weather data
             weather_dict = weather.dict() if hasattr(weather, 'dict') else weather
             vis = weather_dict.get('visibility_miles') if weather_dict else None
             wind = weather_dict.get('wind_speed_knots') if weather_dict else None
             temp = weather_dict.get('temperature_f') if weather_dict else None
             code = weather_dict.get('weather_code') if weather_dict else None
 
+            calibrated_score = risk_score.score if hasattr(risk_score, 'score') else risk_score
+            risk_level = risk_score.risk_level if hasattr(risk_score, 'risk_level') else None
+            raw_score = None
+            if hasattr(risk_score, 'breakdown') and isinstance(risk_score.breakdown, dict):
+                raw_score = risk_score.breakdown.get('final_score', calibrated_score)
+            else:
+                raw_score = calibrated_score
+
+            sched_val = flight.get('scheduled_time_str') or flight.get('scheduled_time')
+            if hasattr(sched_val, 'isoformat'):
+                sched_val = sched_val.isoformat()
+            actual_val = flight.get('actual_time_str') or flight.get('actual_time')
+            if hasattr(actual_val, 'isoformat'):
+                actual_val = actual_val.isoformat()
+
             with self._get_conn() as conn:
+                if not allow_overwrite:
+                    existing = conn.execute(
+                        "SELECT flight_id FROM history_log WHERE flight_id = ?",
+                        (flight_id,)
+                    ).fetchone()
+                    if existing:
+                        return
+
                 conn.execute(insert_sql, (
-                    flight.get('id'),
+                    flight_id,
                     flight.get('number'),
-                    flight.get('scheduled_time_str'),
-                    flight.get('actual_time_str'),
+                    sched_val,
+                    actual_val,
                     flight.get('status'),
-                    risk_score.score if hasattr(risk_score, 'score') else risk_score,
-                    risk_score.risk_level if hasattr(risk_score, 'risk_level') else None,
+                    calibrated_score,
+                    risk_level,
+                    raw_score,
                     vis, wind, temp, code,
                     datetime.now(timezone.utc).isoformat()
                 ))
@@ -569,65 +691,137 @@ class HistoryDatabase:
 
     def add_flight_multi_weather(self, data):
         """
-        Add flight with comprehensive multi-airport weather data.
-
-        Args:
-            data: dict with keys:
-                - flight_number: str
-                - flight_date: str
-                - is_cancelled: bool
-                - origin_airport: str (ICAO code)
-                - dest_airport: str (ICAO code)
-                - puw_weather: dict {visibility_miles, wind_speed_knots, wind_direction, wind_gust_knots,
-                                     temp_f, weather_code, precipitation_in, snow_depth_in,
-                                     cloud_cover_pct, pressure_mb, humidity_pct, conditions}
-                - origin_weather: dict (same structure)
-                - dest_weather: dict (same structure)
+        Add or update a flight with comprehensive multi-airport weather data.
+        Deduplicates by flight_id first, then by (flight_number, flight_date, origin_airport, dest_airport)
+        so same-day multi-leg flights (e.g., AS 2100 BOI->PUW and PUW->BOI) do not collide.
         """
-        check_sql = "SELECT id FROM historical_flights WHERE flight_number = ? AND flight_date = ?"
+        flight_id = data.get('flight_id')
+        flight_number = data.get('flight_number')
+        flight_date = data.get('flight_date')
+        origin_airport = data.get('origin_airport')
+        dest_airport = data.get('dest_airport')
+        puw_weather = data.get('puw_weather') or {}
+        origin_weather = data.get('origin_weather') or {}
+        dest_weather = data.get('dest_weather') or {}
+
         insert_sql = """
         INSERT INTO historical_flights (
+            flight_id, scheduled_time,
             flight_number, flight_date, is_cancelled,
+            raw_status, status_source,
             visibility_miles, wind_speed_knots, temp_f, snowfall_cm, weather_code,
             puw_visibility_miles, puw_wind_speed_knots, puw_wind_direction, puw_temp_f, puw_weather_code,
+            puw_ceiling_ft, puw_flight_category,
             origin_airport,
             origin_visibility_miles, origin_wind_speed_knots, origin_wind_direction, origin_temp_f, origin_weather_code,
+            origin_ceiling_ft,
             dest_airport,
             dest_visibility_miles, dest_wind_speed_knots, dest_wind_direction, dest_temp_f, dest_weather_code,
+            dest_ceiling_ft,
             puw_wind_gust_knots, puw_precipitation_in, puw_snow_depth_in,
             puw_cloud_cover_pct, puw_pressure_mb, puw_humidity_pct, puw_conditions,
             origin_wind_gust_knots, origin_precipitation_in, origin_snow_depth_in,
             origin_cloud_cover_pct, origin_pressure_mb, origin_humidity_pct, origin_conditions,
             dest_wind_gust_knots, dest_precipitation_in, dest_snow_depth_in,
             dest_cloud_cover_pct, dest_pressure_mb, dest_humidity_pct, dest_conditions
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
 
         try:
             with self._get_conn() as conn:
-                # Check for duplicates
-                cursor = conn.execute(check_sql, (data.get('flight_number'), data.get('flight_date')))
-                if cursor.fetchone():
-                    logger.debug(f"Flight {data.get('flight_number')} on {data.get('flight_date')} already exists")
+                existing_row = None
+                if flight_id:
+                    existing_row = conn.execute(
+                        "SELECT id, is_cancelled, puw_visibility_miles FROM historical_flights WHERE flight_id = ? LIMIT 1",
+                        (flight_id,)
+                    ).fetchone()
+                if not existing_row and origin_airport and dest_airport:
+                    existing_row = conn.execute(
+                        """SELECT id, is_cancelled, puw_visibility_miles FROM historical_flights
+                           WHERE flight_number = ? AND substr(flight_date, 1, 10) = ?
+                             AND origin_airport = ? AND dest_airport = ? LIMIT 1""",
+                        (flight_number, flight_date[:10] if flight_date else None, origin_airport, dest_airport)
+                    ).fetchone()
+                if not existing_row and not flight_id:
+                    existing_row = conn.execute(
+                        "SELECT id, is_cancelled, puw_visibility_miles FROM historical_flights WHERE flight_number = ? AND flight_date = ? LIMIT 1",
+                        (flight_number, flight_date)
+                    ).fetchone()
+
+                is_canc_val = 1 if data.get('is_cancelled') else 0
+
+                if existing_row:
+                    row_id, prev_canc, prev_vis = existing_row
+                    updates = []
+                    params = []
+                    if flight_id:
+                        updates.append("flight_id = COALESCE(flight_id, ?)")
+                        params.append(flight_id)
+                    if data.get('scheduled_time'):
+                        updates.append("scheduled_time = COALESCE(scheduled_time, ?)")
+                        params.append(data.get('scheduled_time'))
+                    if data.get('raw_status'):
+                        updates.append("raw_status = ?")
+                        params.append(data.get('raw_status'))
+                    if data.get('status_source'):
+                        updates.append("status_source = ?")
+                        params.append(data.get('status_source'))
+                    if data.get('force_status_update') or (is_canc_val == 1 and prev_canc != 1):
+                        updates.append("is_cancelled = ?")
+                        params.append(is_canc_val)
+                    if prev_vis is None and puw_weather.get('visibility_miles') is not None:
+                        updates.extend([
+                            "visibility_miles = ?", "wind_speed_knots = ?", "temp_f = ?", "weather_code = ?",
+                            "puw_visibility_miles = ?", "puw_wind_speed_knots = ?", "puw_wind_direction = ?",
+                            "puw_temp_f = ?", "puw_weather_code = ?", "puw_ceiling_ft = ?", "puw_flight_category = ?",
+                            "puw_wind_gust_knots = ?", "puw_precipitation_in = ?", "puw_snow_depth_in = ?",
+                            "puw_cloud_cover_pct = ?", "puw_pressure_mb = ?", "puw_humidity_pct = ?", "puw_conditions = ?",
+                            "origin_visibility_miles = COALESCE(origin_visibility_miles, ?)",
+                            "origin_wind_speed_knots = COALESCE(origin_wind_speed_knots, ?)",
+                            "origin_wind_direction = COALESCE(origin_wind_direction, ?)",
+                            "origin_temp_f = COALESCE(origin_temp_f, ?)",
+                            "origin_ceiling_ft = COALESCE(origin_ceiling_ft, ?)",
+                            "dest_visibility_miles = COALESCE(dest_visibility_miles, ?)",
+                            "dest_wind_speed_knots = COALESCE(dest_wind_speed_knots, ?)",
+                            "dest_wind_direction = COALESCE(dest_wind_direction, ?)",
+                            "dest_temp_f = COALESCE(dest_temp_f, ?)",
+                            "dest_ceiling_ft = COALESCE(dest_ceiling_ft, ?)"
+                        ])
+                        params.extend([
+                            puw_weather.get('visibility_miles'), puw_weather.get('wind_speed_knots'),
+                            puw_weather.get('temp_f'), puw_weather.get('weather_code'),
+                            puw_weather.get('visibility_miles'), puw_weather.get('wind_speed_knots'),
+                            puw_weather.get('wind_direction'), puw_weather.get('temp_f'),
+                            puw_weather.get('weather_code'), puw_weather.get('ceiling_ft'),
+                            puw_weather.get('flight_category'), puw_weather.get('wind_gust_knots'),
+                            puw_weather.get('precipitation_in'), puw_weather.get('snow_depth_in'),
+                            puw_weather.get('cloud_cover_pct'), puw_weather.get('pressure_mb'),
+                            puw_weather.get('humidity_pct'), puw_weather.get('conditions'),
+                            origin_weather.get('visibility_miles'), origin_weather.get('wind_speed_knots'),
+                            origin_weather.get('wind_direction'), origin_weather.get('temp_f'),
+                            origin_weather.get('ceiling_ft'),
+                            dest_weather.get('visibility_miles'), dest_weather.get('wind_speed_knots'),
+                            dest_weather.get('wind_direction'), dest_weather.get('temp_f'),
+                            dest_weather.get('ceiling_ft')
+                        ])
+                    if updates:
+                        params.append(row_id)
+                        conn.execute(f"UPDATE historical_flights SET {', '.join(updates)} WHERE id = ?", params)
                     return
 
-                # Extract weather data
-                puw_weather = data.get('puw_weather', {})
-                origin_weather = data.get('origin_weather', {})
-                dest_weather = data.get('dest_weather', {})
-
-                # Insert with comprehensive airport weather
-                # Column order matches schema: flight info, legacy fields, puw core, origin_airport, origin core, dest_airport, dest core, then comprehensive fields for all 3
                 conn.execute(insert_sql, (
-                    # Flight info
-                    data.get('flight_number'),
-                    data.get('flight_date'),
-                    1 if data.get('is_cancelled') else 0,
+                    flight_id,
+                    data.get('scheduled_time'),
+                    flight_number,
+                    flight_date,
+                    is_canc_val,
+                    data.get('raw_status'),
+                    data.get('status_source'),
                     # Legacy columns (use PUW data for backward compatibility)
                     puw_weather.get('visibility_miles'),
                     puw_weather.get('wind_speed_knots'),
                     puw_weather.get('temp_f'),
-                    None,  # snowfall_cm (deprecated, always NULL)
+                    None,
                     puw_weather.get('weather_code'),
                     # PUW weather - core fields
                     puw_weather.get('visibility_miles'),
@@ -635,22 +829,24 @@ class HistoryDatabase:
                     puw_weather.get('wind_direction'),
                     puw_weather.get('temp_f'),
                     puw_weather.get('weather_code'),
+                    puw_weather.get('ceiling_ft'),
+                    puw_weather.get('flight_category'),
                     # Origin airport
-                    data.get('origin_airport'),
-                    # Origin weather - core fields
+                    origin_airport,
                     origin_weather.get('visibility_miles'),
                     origin_weather.get('wind_speed_knots'),
                     origin_weather.get('wind_direction'),
                     origin_weather.get('temp_f'),
                     origin_weather.get('weather_code'),
+                    origin_weather.get('ceiling_ft'),
                     # Dest airport
-                    data.get('dest_airport'),
-                    # Dest weather - core fields
+                    dest_airport,
                     dest_weather.get('visibility_miles'),
                     dest_weather.get('wind_speed_knots'),
                     dest_weather.get('wind_direction'),
                     dest_weather.get('temp_f'),
                     dest_weather.get('weather_code'),
+                    dest_weather.get('ceiling_ft'),
                     # PUW weather - comprehensive fields
                     puw_weather.get('wind_gust_knots'),
                     puw_weather.get('precipitation_in'),
@@ -676,7 +872,7 @@ class HistoryDatabase:
                     dest_weather.get('humidity_pct'),
                     dest_weather.get('conditions')
                 ))
-                logger.info(f"Added flight {data.get('flight_number')} with comprehensive multi-airport weather")
+                logger.info(f"Added flight {flight_number} ({origin_airport}->{dest_airport}) with multi-airport weather")
         except Exception as e:
             logger.error(f"Failed to insert multi-airport flight: {e}", exc_info=True)
 
@@ -854,65 +1050,65 @@ class HistoryDatabase:
         except Exception as e:
             logger.error(f"Failed to store multi-airport prediction: {e}", exc_info=True)
 
-    def get_flight_multi_airport_weather(self, flight_number, flight_date):
+    def get_flight_multi_airport_weather(self, flight_number, flight_date, flight_id=None):
         """
         Retrieve multi-airport weather data for a specific historical flight.
-
-        Args:
-            flight_number: Flight number (e.g., "AS 2132")
-            flight_date: Flight date string (ISO format) or datetime object
-
-        Returns:
-            dict with keys 'puw', 'origin', 'dest' containing weather dicts,
-            or None if no multi-airport data found
+        Matches by flight_id first if provided, falling back to (flight_number, flight_date).
         """
+        if hasattr(flight_date, 'strftime'):
+            date_part = flight_date.strftime('%Y-%m-%d')
+        elif isinstance(flight_date, str):
+            date_part = flight_date[:10] if len(flight_date) >= 10 else flight_date
+        else:
+            return None
+
         conn = self._get_conn()
         cursor = conn.cursor()
 
-        # Convert datetime to string if needed, then extract date part (YYYY-MM-DD)
-        if hasattr(flight_date, 'strftime'):
-            # It's a datetime object
-            date_part = flight_date.strftime('%Y-%m-%d')
-        elif isinstance(flight_date, str):
-            # It's a string
-            date_part = flight_date[:10] if len(flight_date) >= 10 else flight_date
-        else:
-            # Unknown type, return None
-            return None
-
-        cursor.execute("""
+        select_cols = """
             SELECT
                 puw_visibility_miles, puw_wind_speed_knots, puw_wind_direction, puw_temp_f, puw_weather_code,
                 puw_wind_gust_knots, puw_precipitation_in, puw_snow_depth_in,
                 puw_cloud_cover_pct, puw_pressure_mb, puw_humidity_pct, puw_conditions,
+                puw_ceiling_ft, puw_flight_category,
                 origin_visibility_miles, origin_wind_speed_knots, origin_wind_direction, origin_temp_f, origin_weather_code,
                 origin_wind_gust_knots, origin_precipitation_in, origin_snow_depth_in,
                 origin_cloud_cover_pct, origin_pressure_mb, origin_humidity_pct, origin_conditions,
+                origin_ceiling_ft,
                 dest_visibility_miles, dest_wind_speed_knots, dest_wind_direction, dest_temp_f, dest_weather_code,
                 dest_wind_gust_knots, dest_precipitation_in, dest_snow_depth_in,
                 dest_cloud_cover_pct, dest_pressure_mb, dest_humidity_pct, dest_conditions,
+                dest_ceiling_ft,
                 origin_airport, dest_airport
             FROM historical_flights
-            WHERE flight_number = ? AND substr(flight_date, 1, 10) = ?
-            LIMIT 1
-        """, (flight_number, date_part))
+        """
 
-        row = cursor.fetchone()
+        row = None
+        if flight_id:
+            cursor.execute(select_cols + " WHERE flight_id = ? LIMIT 1", (flight_id,))
+            row = cursor.fetchone()
+        if not row:
+            cursor.execute(
+                select_cols + " WHERE flight_number = ? AND substr(flight_date, 1, 10) = ? LIMIT 1",
+                (flight_number, date_part)
+            )
+            row = cursor.fetchone()
         conn.close()
 
         if not row:
             return None
 
-        # Unpack row with comprehensive weather fields
         (puw_vis, puw_wind, puw_wind_dir, puw_temp, puw_code,
          puw_gust, puw_precip, puw_snow, puw_cloud, puw_pressure, puw_humidity, puw_conditions,
+         puw_ceiling, puw_flt_cat,
          origin_vis, origin_wind, origin_wind_dir, origin_temp, origin_code,
          origin_gust, origin_precip, origin_snow, origin_cloud, origin_pressure, origin_humidity, origin_conditions,
+         origin_ceiling,
          dest_vis, dest_wind, dest_wind_dir, dest_temp, dest_code,
          dest_gust, dest_precip, dest_snow, dest_cloud, dest_pressure, dest_humidity, dest_conditions,
+         dest_ceiling,
          origin_airport, dest_airport) = row
 
-        # Check if we have any multi-airport data
         has_puw = puw_vis is not None
         has_origin = origin_vis is not None
         has_dest = dest_vis is not None
@@ -935,7 +1131,9 @@ class HistoryDatabase:
                 'cloud_cover_pct': puw_cloud,
                 'pressure_mb': puw_pressure,
                 'humidity_pct': puw_humidity,
-                'conditions': puw_conditions
+                'conditions': puw_conditions,
+                'ceiling_ft': puw_ceiling,
+                'flight_category': puw_flt_cat
             }
 
         if has_origin and origin_airport:
@@ -951,7 +1149,8 @@ class HistoryDatabase:
                 'cloud_cover_pct': origin_cloud,
                 'pressure_mb': origin_pressure,
                 'humidity_pct': origin_humidity,
-                'conditions': origin_conditions
+                'conditions': origin_conditions,
+                'ceiling_ft': origin_ceiling
             }
 
         if has_dest and dest_airport:
@@ -967,30 +1166,143 @@ class HistoryDatabase:
                 'cloud_cover_pct': dest_cloud,
                 'pressure_mb': dest_pressure,
                 'humidity_pct': dest_humidity,
-                'conditions': dest_conditions
+                'conditions': dest_conditions,
+                'ceiling_ft': dest_ceiling
             }
 
         return result if result else None
 
-    def update_flight_cancellation_status(self, flight_number, flight_date, is_cancelled):
+    def update_flight_cancellation_status(self, flight_number, flight_date, is_cancelled, flight_id=None, raw_status=None, status_source=None):
         """
         Update the is_cancelled status for a historical flight.
-
-        Args:
-            flight_number: Flight number (e.g., "AS 2132")
-            flight_date: Flight date (YYYY-MM-DD format)
-            is_cancelled: Boolean indicating if flight is cancelled
+        Matches by flight_id if available, otherwise (flight_number, flight_date).
         """
         try:
             with self._get_conn() as conn:
+                if flight_id:
+                    cur = conn.execute("""
+                        UPDATE historical_flights
+                        SET is_cancelled = ?,
+                            raw_status = COALESCE(?, raw_status),
+                            status_source = COALESCE(?, status_source)
+                        WHERE flight_id = ?
+                    """, (1 if is_cancelled else 0, raw_status, status_source, flight_id))
+                    if cur.rowcount > 0:
+                        return
                 conn.execute("""
                     UPDATE historical_flights
-                    SET is_cancelled = ?
+                    SET is_cancelled = ?,
+                        raw_status = COALESCE(?, raw_status),
+                        status_source = COALESCE(?, status_source)
                     WHERE flight_number = ? AND substr(flight_date, 1, 10) = ?
-                """, (1 if is_cancelled else 0, flight_number, flight_date))
+                """, (1 if is_cancelled else 0, raw_status, status_source, flight_number, flight_date[:10] if flight_date else flight_date))
                 logger.debug(f"Updated cancellation status for {flight_number} on {flight_date}")
         except Exception as e:
             logger.error(f"Failed to update cancellation status: {e}")
+
+    def upsert_historical_flight_outcome(self, flight, is_cancelled, raw_status=None, status_source="aerodatabox"):
+        """
+        Ensure an active/completed flight outcome is recorded in historical_flights
+        without waiting for a frontend /api/dashboard cache miss.
+        """
+        sched_str = flight.get('scheduled_time_str') or flight.get('scheduled_time')
+        if hasattr(sched_str, 'isoformat'):
+            sched_str = sched_str.isoformat()
+        if not sched_str:
+            return
+
+        date_str = sched_str[:10]
+        self.add_flight_multi_weather({
+            'flight_id': flight.get('id') or flight.get('flight_id'),
+            'scheduled_time': sched_str,
+            'flight_number': flight.get('number'),
+            'flight_date': date_str,
+            'is_cancelled': bool(is_cancelled),
+            'raw_status': raw_status or flight.get('status'),
+            'status_source': status_source,
+            'force_status_update': True,
+            'origin_airport': flight.get('origin'),
+            'dest_airport': flight.get('destination'),
+            'puw_weather': {},
+            'origin_weather': {},
+            'dest_weather': {}
+        })
+
+    def record_adsb_sightings(self, sightings):
+        """
+        Store ADS-B sightings reported by a local collector near PUW.
+        Returns number of rows inserted.
+        """
+        if not sightings:
+            return 0
+        sql = """
+        INSERT OR REPLACE INTO adsb_sightings (
+            flight_ident, hex, reg, seen_at, lat, lon, alt_baro, ground_speed, event_type
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        inserted = 0
+        try:
+            with self._get_conn() as conn:
+                for s in sightings:
+                    ident = (s.get('flight_ident') or s.get('flight') or '').strip().upper()
+                    seen_at = s.get('seen_at') or datetime.now(timezone.utc).isoformat()
+                    if not ident:
+                        continue
+                    conn.execute(sql, (
+                        ident,
+                        s.get('hex'),
+                        s.get('reg'),
+                        seen_at,
+                        s.get('lat'),
+                        s.get('lon'),
+                        s.get('alt_baro'),
+                        s.get('ground_speed'),
+                        s.get('event_type', 'observed')
+                    ))
+                    inserted += 1
+        except Exception as e:
+            logger.error(f"Failed to record ADS-B sightings: {e}")
+        return inserted
+
+    def find_adsb_match(self, flight_number, aircraft_reg, scheduled_dt, window_minutes=90):
+        """
+        Check if local ADS-B collector observed this flight within ±window_minutes of scheduled_dt.
+        Matches ICAO/IATA callsign variants (e.g., AS 2356 <-> ASA2356 / QXE2356) or aircraft registration.
+        """
+        if not scheduled_dt:
+            return None
+        try:
+            clean_num = (flight_number or '').replace(' ', '').upper()
+            candidates = {clean_num}
+            if clean_num.startswith('AS'):
+                num_part = clean_num[2:]
+                candidates.add(f"ASA{num_part}")
+                candidates.add(f"QXE{num_part}")
+            elif clean_num.startswith('DL'):
+                candidates.add(f"DAL{clean_num[2:]}")
+            elif clean_num.startswith('UA'):
+                candidates.add(f"UAL{clean_num[2:]}")
+
+            start_iso = (scheduled_dt - timedelta(minutes=window_minutes)).isoformat()
+            end_iso = (scheduled_dt + timedelta(minutes=window_minutes)).isoformat()
+
+            with self._get_conn() as conn:
+                conn.row_factory = sqlite3.Row
+                placeholders = ",".join("?" for _ in candidates)
+                params = list(candidates) + [start_iso, end_iso]
+                query = f"""
+                    SELECT * FROM adsb_sightings
+                    WHERE (flight_ident IN ({placeholders})
+                """
+                if aircraft_reg and aircraft_reg != 'Unknown':
+                    query += " OR UPPER(reg) = ?"
+                    params.insert(len(candidates), aircraft_reg.strip().upper())
+                query += ") AND seen_at >= ? AND seen_at <= ? ORDER BY seen_at DESC LIMIT 1"
+                row = conn.execute(query, params).fetchone()
+                return dict(row) if row else None
+        except Exception as e:
+            logger.debug(f"ADS-B match lookup failed: {e}")
+            return None
 
     def analyze_feature_importance(self):
         """

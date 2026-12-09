@@ -1,7 +1,8 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
+import hmac
 import logging
 import os
 import threading
@@ -14,6 +15,7 @@ from .flight_data import FlightData
 from .weather_data import WeatherData
 from .faa_data import FAAStatusAPI
 from .prediction_engine import PredictionEngine, RiskScore
+from .adsb_live import LiveADSBTracker
 
 # Configure Logging
 log_handlers = [logging.StreamHandler()]
@@ -47,16 +49,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize Data Managers
+# Initialize Data Managers (wire API usage tracking into SQLite metadata)
 fd = FlightData()
-wd = WeatherData()
-faa = FAAStatusAPI()
+wd = WeatherData(usage_callback=fd.history_db.increment_api_usage)
+faa = FAAStatusAPI(usage_callback=fd.history_db.increment_api_usage)
 pe = PredictionEngine()
+adsb_live = LiveADSBTracker(usage_callback=fd.history_db.increment_api_usage)
 
-# Event-Driven Cache for Dashboard Data
+DASHBOARD_CACHE_TTL_SECONDS = 900  # 15 minutes
+
+# Event-Driven + TTL Cache for Dashboard Data
 dashboard_cache = {
     "data": None,
-    "valid": False
+    "valid": False,
+    "computed_at": None
 }
 
 monthly_stats_cache = {
@@ -72,34 +78,46 @@ bts_stats_cache = {
 def invalidate_dashboard_cache():
     """Invalidate dashboard cache when flight data changes"""
     dashboard_cache["valid"] = False
+    dashboard_cache["computed_at"] = None
     monthly_stats_cache["valid"] = False
     logger.info("Dashboard cache invalidated")
 
-def sync_and_invalidate(full_sync=False):
-    """Wrapper for smart_sync that invalidates cache after sync"""
-    fd.smart_sync(full_sync=full_sync)
-    invalidate_dashboard_cache()
+def sync_and_invalidate(full_sync=False, force=False, is_startup=False):
+    """Wrapper for smart_sync that invalidates cache only when a sync actually ran."""
+    result = fd.smart_sync(full_sync=full_sync, force=force, is_startup=is_startup)
+    if result == "Sync Complete":
+        invalidate_dashboard_cache()
+    return result
+
+def daily_maintenance():
+    """Daily maintenance: DB backup + refresh calibration & feature-importance weights."""
+    if os.getenv("BACKUP_ENABLED", "true").lower() == "true":
+        try:
+            from .backup_manager import scheduled_backup
+            scheduled_backup()
+        except Exception as e:
+            logger.error(f"Scheduled backup failed: {e}")
+
+    try:
+        pe.refresh_calibration()
+        res = pe.update_weights_from_feature_importance(min_samples=50)
+        logger.info(f"Daily self-improvement check: {res.get('status')}, cal={pe.calibration_factor}")
+        invalidate_dashboard_cache()
+    except Exception as e:
+        logger.error(f"Daily calibration/weight update failed: {e}")
 
 # Scheduler Setup
 scheduler = BackgroundScheduler()
 
-# Quick Sync every 60 minutes (Active Window: -4h to +8h)
-# Uses 1 API call per run -> ~24 calls/day
-# Reduced from 45min to reduce API usage while maintaining freshness
+# Quick Sync every 60 minutes (Active Window: -4h to +8h, skips PUW quiet hours 00:30-04:15 PT)
 scheduler.add_job(lambda: sync_and_invalidate(full_sync=False), 'interval', minutes=60)
 
-# Full Sync every 8 hours (Deep Refresh: -12h to +48h)
-# Uses 5 API calls (1 for -12h, 4 for +48h) -> ~15 calls/day
-# Also runs gap filling (max 2 gaps = 4 API calls) -> up to ~19 calls/day from this job
-# Total expected: ~24 quick + ~19 full + ~10 startup = ~53 calls/day (reduced from 690)
-scheduler.add_job(lambda: sync_and_invalidate(full_sync=True), 'interval', hours=8)
+# Full Sync every 12 hours (Deep Refresh: -12h to +36h + max 1 gap fill)
+scheduler.add_job(lambda: sync_and_invalidate(full_sync=True), 'interval', hours=12)
 
-# Database Backup every 24 hours
-if os.getenv("BACKUP_ENABLED", "true").lower() == "true":
-    from .backup_manager import scheduled_backup
-    backup_interval = int(os.getenv("BACKUP_INTERVAL_HOURS", "24"))
-    scheduler.add_job(scheduled_backup, 'interval', hours=backup_interval)
-    logger.info(f"Automated backups enabled (every {backup_interval} hours)")
+# Daily Backup + Self-Improvement (Calibration & Learned Weights)
+backup_interval = int(os.getenv("BACKUP_INTERVAL_HOURS", "24"))
+scheduler.add_job(daily_maintenance, 'interval', hours=backup_interval)
 
 scheduler.start()
 
@@ -107,24 +125,22 @@ scheduler.start()
 def startup_event():
     """
     Run on application startup.
-    Performs initial sync in background thread to prevent blocking health checks.
+    Performs cooldown-aware initial sync in background thread to avoid cold-start API storms
+    and keep health checks non-blocking.
     """
-    logger.info("Application startup: Starting background sync...")
+    logger.info("Application startup: Starting background sync check...")
 
     def background_initial_sync():
-        """Run initial sync in background to avoid blocking startup"""
         try:
-            logger.info("Background initial sync starting...")
-            # smart_sync has built-in logic: if DB is empty, it does a full backfill/forward fill.
-            sync_and_invalidate(full_sync=True)
-            logger.info("Background initial sync completed successfully")
+            logger.info("Background startup sync check starting...")
+            result = sync_and_invalidate(full_sync=False, is_startup=True)
+            logger.info(f"Background startup sync result: {result}")
         except Exception as e:
             logger.error(f"Failed to perform initial sync on startup: {e}", exc_info=True)
 
-    # Start sync in background thread so app can respond to health checks immediately
     sync_thread = threading.Thread(target=background_initial_sync, daemon=True)
     sync_thread.start()
-    logger.info("Application startup complete - sync running in background")
+    logger.info("Application startup complete - sync check running in background")
 
 # --- Models ---
 class Flight(BaseModel):
@@ -178,6 +194,12 @@ class DashboardData(BaseModel):
     weather_forecast: List[dict] # Simple daily forecast
     data_freshness: DataFreshness
     history_range: Optional[dict] = None # {start_date, end_date, total_flights, days_covered}
+    aviation_briefing: Optional[dict] = None # Current METAR/TAF briefing by airport
+    alternate_airports: Optional[dict] = None # KGEG & KLWS backup comparison
+    puw_trend: Optional[dict] = None # 3h METAR trend + active PUW runway
+    pirep_summary: Optional[dict] = None # Nearby NOAA PIREPs
+    hourly_timeline: Optional[List[dict]] = None # Next 24h PUW aviation strip
+    live_aircraft: Optional[List[dict]] = None # Live airborne PUW flights (adsb.fi)
 
 # --- Helpers ---
 def process_flights():
@@ -186,6 +208,8 @@ def process_flights():
     """
     flights = fd.get_flights(days_back=7, hours_forward=48)
     weather_map = wd.get_weather_for_flights(flights)
+    puw_trend = wd.get_puw_trend()
+    pirep_summary = wd.get_pirep_summary()
     
     # Timezone setup
     to_zone = tz.gettz('America/Los_Angeles')
@@ -285,25 +309,49 @@ def process_flights():
                 description=", ".join(desc)
             )
         
-        # Inbound Alert (Future only)
+        # Inbound Alert & Risk Propagation (Future departures)
         inbound_msg = None
+        inbound_risk = None
         if local_dt > now_local and f['type'] == 'departure':
-             reg = f.get('aircraft_reg')
-             if reg and reg != 'Unknown' and f.get('id'):
-                 plane_flights = aircraft_map.get(reg, [])
-                 try:
-                     # Find index by ID
-                     # Note: f is the raw dict, plane_flights has raw dicts
-                     idx = next(i for i, x in enumerate(plane_flights) if x.get('id') == f['id'])
-                     if idx > 0:
-                         inbound = plane_flights[idx-1]
-                         in_stat = inbound['status'].lower()
-                         if in_stat in ['cancelled', 'canceled']:
-                             inbound_msg = f"Inbound {inbound['number']} Cancelled"
-                         elif in_stat not in ['active', 'landed', 'scheduled', 'expected']:
-                             inbound_msg = f"Inbound: {inbound['status']}"
-                 except StopIteration:
-                     pass
+            inbound_flight = None
+            reg = f.get('aircraft_reg')
+            if reg and reg != 'Unknown' and f.get('id'):
+                plane_flights = aircraft_map.get(reg, [])
+                try:
+                    idx = next(i for i, x in enumerate(plane_flights) if x.get('id') == f['id'])
+                    if idx > 0:
+                        inbound_flight = plane_flights[idx - 1]
+                except StopIteration:
+                    pass
+
+            # Fallback: infer turn-around arrival at KPUW (same airline arriving 20-120 min prior)
+            if not inbound_flight and sched_dt:
+                airline_name = (f.get('airline') or '').lower()
+                turn_candidates = []
+                for cand in flights:
+                    if cand.get('type') != 'arrival':
+                        continue
+                    c_sched = cand.get('scheduled_time')
+                    if not c_sched:
+                        continue
+                    if c_sched.tzinfo is None:
+                        c_sched = c_sched.replace(tzinfo=from_zone)
+                    diff_mins = (sched_dt - c_sched).total_seconds() / 60.0
+                    if 20 <= diff_mins <= 120:
+                        if not airline_name or airline_name == 'unknown' or (cand.get('airline') or '').lower() == airline_name:
+                            turn_candidates.append((diff_mins, cand))
+                if turn_candidates:
+                    turn_candidates.sort(key=lambda item: item[0])
+                    inbound_flight = turn_candidates[0][1]
+
+            if inbound_flight:
+                in_stat = (inbound_flight.get('status') or '').lower()
+                if in_stat in ['cancelled', 'canceled']:
+                    inbound_msg = f"Inbound {inbound_flight['number']} Cancelled"
+                elif in_stat in ['delayed', 'diverted']:
+                    inbound_msg = f"Inbound {inbound_flight['number']} {inbound_flight['status']}"
+                elif in_stat not in ['active', 'landed', 'arrived', 'scheduled', 'expected', 'unknown']:
+                    inbound_msg = f"Inbound {inbound_flight['number']}: {inbound_flight['status']}"
 
         # Construct Response Object
         status_raw = f.get('status', 'Unknown')
@@ -312,18 +360,17 @@ def process_flights():
         # Normalize status for display and logic
         if local_dt > now_local:
             # FUTURE FLIGHTS
-            # "Unknown" usually means "Scheduled" in our API source
             if status_raw.lower() == 'unknown':
                 status_display = 'Scheduled'
         else:
             # PAST FLIGHTS
-            # If a flight is in the past but still "Expected", "Scheduled", or "Unknown",
-            # it implies the API stopped tracking it. We assume it completed normally.
             if status_raw.lower() in ['expected', 'scheduled', 'unknown', 'active']:
                 if f['type'] == 'arrival':
                     status_display = 'Landed'
                 else:
                     status_display = 'Departed'
+            elif status_raw.lower() in ['canceleduncertain', 'cancelleduncertain']:
+                status_display = 'Unconfirmed'
         
         effective_status = status_display.lower()
         f_out['status'] = status_display 
@@ -333,19 +380,18 @@ def process_flights():
         prediction_grade = None # For Scorecard
         multi_airport_weather = None
 
-        # Extract multi-airport weather from weather_map (for both future AND historical)
         # Helper to ensure numeric values
         def ensure_numeric_weather(weather_dict):
             if not weather_dict:
                 return {}
             w = weather_dict.copy()
             numeric_fields = ['visibility_miles', 'wind_speed_knots', 'wind_direction', 'temperature_f',
-                            'wind_gust_knots', 'precipitation_in', 'snow_depth_in',
-                            'cloud_cover_pct', 'pressure_mb', 'humidity_pct', 'weather_code']
+                            'wind_gust_knots', 'wind_shear_kts', 'precipitation_in', 'snow_depth_in',
+                            'cloud_cover_pct', 'ceiling_ft', 'pressure_mb', 'humidity_pct',
+                            'weather_code', 'temp_dewpoint_spread_f']
             for field in numeric_fields:
                 if field in w and w[field] is not None:
                     try:
-                        # Convert to float if it's a string
                         if isinstance(w[field], str):
                             w[field] = float(w[field])
                     except (ValueError, TypeError):
@@ -356,12 +402,10 @@ def process_flights():
         origin_weather = {}
         dest_weather = {}
 
-        # Get weather from airports dict if available
         if w_cond and 'airports' in w_cond:
             airports_weather = w_cond['airports']
             puw_weather = ensure_numeric_weather(airports_weather.get('KPUW', w_cond))
 
-            # Get origin/destination weather
             origin_code = f_out.get('origin')
             dest_code = f_out.get('destination')
 
@@ -372,19 +416,19 @@ def process_flights():
                 dest_weather = ensure_numeric_weather(airports_weather[dest_code])
 
         if local_dt > now_local:
-            # Future: Calculate Fresh Risk with Multi-Airport Weather
-            # Use multi-airport risk calculation
-            risk_obj = pe.calculate_risk_multi_airport(f_out, puw_weather, origin_weather, dest_weather)
+            # Future: Calculate Fresh Risk with Multi-Airport Weather + Inbound + Trend + PIREPs
+            risk_obj = pe.calculate_risk_multi_airport(
+                f_out, puw_weather, origin_weather, dest_weather,
+                inbound_alert=inbound_msg, inbound_risk_score=inbound_risk,
+                puw_trend=puw_trend, pirep_summary=pirep_summary
+            )
 
-            # Log the PREDICTION immediately (while we have fresh weather data)
-            # This is critical for learning - we need to log what we predicted BEFORE we know the outcome
-            fd.history_db.log_prediction(f_out, w_cond, risk_obj)
+            # Log pre-flight prediction (stored with raw_predicted_risk for unbiased calibration)
+            fd.history_db.log_prediction(f_out, w_cond, risk_obj, allow_overwrite=True)
 
-            # Log multi-airport weather to historical_flights table NOW (while we have the weather data)
-            # This ensures that when the flight becomes historical, we already have the weather stored
+            # Persist multi-airport weather to historical_flights now while fresh
             flight_date_str = f_out.get('scheduled_time')[:10] if f_out.get('scheduled_time') else None
             if flight_date_str and (puw_weather or origin_weather or dest_weather):
-                # Convert weather dicts to match expected format (temp_f instead of temperature_f)
                 def prepare_weather(weather_dict):
                     if not weather_dict:
                         return {}
@@ -392,10 +436,9 @@ def process_flights():
                     if 'temperature_f' in w:
                         w['temp_f'] = w.pop('temperature_f')
 
-                    # Ensure numeric fields are floats, not strings
                     numeric_fields = ['visibility_miles', 'wind_speed_knots', 'wind_direction', 'temp_f',
                                     'wind_gust_knots', 'precipitation_in', 'snow_depth_in',
-                                    'cloud_cover_pct', 'pressure_mb', 'humidity_pct', 'weather_code']
+                                    'cloud_cover_pct', 'ceiling_ft', 'pressure_mb', 'humidity_pct', 'weather_code']
                     for field in numeric_fields:
                         if field in w and w[field] is not None:
                             try:
@@ -405,9 +448,13 @@ def process_flights():
                     return w
 
                 fd.history_db.add_flight_multi_weather({
+                    'flight_id': f_out.get('id'),
+                    'scheduled_time': f_out.get('scheduled_time'),
                     'flight_number': f_out.get('number'),
                     'flight_date': flight_date_str,
-                    'is_cancelled': False,  # It's a future flight, not cancelled yet
+                    'is_cancelled': status_raw.lower() in ('cancelled', 'canceled'),
+                    'raw_status': status_raw,
+                    'status_source': 'aerodatabox',
                     'origin_airport': f_out.get('origin'),
                     'dest_airport': f_out.get('destination'),
                     'puw_weather': prepare_weather(puw_weather),
@@ -415,55 +462,41 @@ def process_flights():
                     'dest_weather': prepare_weather(dest_weather)
                 })
 
-            # Build multi-airport weather dict for frontend
-            multi_airport_weather = {}
-            # Always include KPUW, even if data is null (shows we attempted to fetch it)
-            if puw_weather is not None:  # Check for None specifically, not empty dict
-                multi_airport_weather['KPUW'] = {
-                    'visibility_miles': puw_weather.get('visibility_miles'),
-                    'wind_speed_knots': puw_weather.get('wind_speed_knots'),
-                    'wind_direction': puw_weather.get('wind_direction'),
-                    'temperature_f': puw_weather.get('temperature_f'),
-                    'weather_code': puw_weather.get('weather_code'),
-                    'airport_name': 'Pullman-Moscow Regional'
+            # Build enriched multi-airport weather dict for frontend
+            def format_frontend_weather(w_dict, airport_name):
+                return {
+                    'visibility_miles': w_dict.get('visibility_miles'),
+                    'wind_speed_knots': w_dict.get('wind_speed_knots'),
+                    'wind_gust_knots': w_dict.get('wind_gust_knots'),
+                    'wind_direction': w_dict.get('wind_direction'),
+                    'temperature_f': w_dict.get('temperature_f'),
+                    'weather_code': w_dict.get('weather_code'),
+                    'ceiling_ft': w_dict.get('ceiling_ft'),
+                    'flight_category': w_dict.get('flight_category'),
+                    'precipitation_in': w_dict.get('precipitation_in'),
+                    'snow_depth_in': w_dict.get('snow_depth_in'),
+                    'conditions': w_dict.get('conditions'),
+                    'source': w_dict.get('source'),
+                    'airport_name': airport_name
                 }
+
+            multi_airport_weather = {}
+            if puw_weather is not None:
+                multi_airport_weather['KPUW'] = format_frontend_weather(puw_weather, 'Pullman-Moscow Regional')
             if origin_weather and f_out.get('origin'):
                 origin_code = f_out['origin']
                 airport_name = {'KSEA': 'Seattle-Tacoma', 'KBOI': 'Boise'}.get(origin_code, origin_code)
-                multi_airport_weather[origin_code] = {
-                    'visibility_miles': origin_weather.get('visibility_miles'),
-                    'wind_speed_knots': origin_weather.get('wind_speed_knots'),
-                    'wind_direction': origin_weather.get('wind_direction'),
-                    'temperature_f': origin_weather.get('temperature_f'),
-                    'weather_code': origin_weather.get('weather_code'),
-                    'airport_name': airport_name
-                }
+                multi_airport_weather[origin_code] = format_frontend_weather(origin_weather, airport_name)
             if dest_weather and f_out.get('destination'):
                 dest_code = f_out['destination']
                 airport_name = {'KSEA': 'Seattle-Tacoma', 'KBOI': 'Boise'}.get(dest_code, dest_code)
-                multi_airport_weather[dest_code] = {
-                    'visibility_miles': dest_weather.get('visibility_miles'),
-                    'wind_speed_knots': dest_weather.get('wind_speed_knots'),
-                    'wind_direction': dest_weather.get('wind_direction'),
-                    'temperature_f': dest_weather.get('temperature_f'),
-                    'weather_code': dest_weather.get('weather_code'),
-                    'airport_name': airport_name
-                }
+                multi_airport_weather[dest_code] = format_frontend_weather(dest_weather, airport_name)
         else:
             # Historical: Retrieve Logged Prediction
-            # If not found, we could re-calculate, but that's "cheating".
-            # Let's only show scorecard if we actually predicted it.
             flight_id = f.get('id')
             logged = hist_preds.get(flight_id) if flight_id else None
             if logged and logged.get('score') is not None:
-                # Reconstruct a partial risk object for display
                 risk_obj = RiskScore(logged['score'], [], logged['level'], breakdown={}, detailed_factors=[])
-
-                # Grade the Prediction
-                # High Risk (>= 70) + Cancelled = Nailed It
-                # Low Risk (< 40) + Landed = Smooth Sailing
-                # High Risk + Landed = False Alarm
-                # Low Risk + Cancelled = Miss
 
                 score = logged['score']
                 is_cancelled = effective_status in ['cancelled', 'canceled']
@@ -472,29 +505,26 @@ def process_flights():
                 if is_cancelled:
                     if score >= 70: prediction_grade = "Nailed It"
                     elif score < 40: prediction_grade = "Miss"
-                    else: prediction_grade = "Neutral" # Medium risk is ambiguous
+                    else: prediction_grade = "Neutral"
                 elif is_landed:
                     if score < 40: prediction_grade = "Smooth"
                     elif score >= 70: prediction_grade = "False Alarm"
                     else: prediction_grade = "Neutral"
 
-            # Fetch multi-airport weather from historical database
+            # Fetch multi-airport weather from historical database (match flight_id first)
             historical_weather = fd.history_db.get_flight_multi_airport_weather(
                 f.get('number'),
-                f.get('scheduled_time')
+                f.get('scheduled_time'),
+                flight_id=f.get('id')
             )
 
             if historical_weather:
-                # Build multi-airport weather dict for frontend
                 multi_airport_weather = {}
-
                 if 'KPUW' in historical_weather:
                     multi_airport_weather['KPUW'] = {
                         **historical_weather['KPUW'],
                         'airport_name': 'Pullman-Moscow Regional'
                     }
-
-                # Add origin airport if exists
                 origin_code = f.get('origin')
                 if origin_code and origin_code in historical_weather:
                     airport_name = {'KSEA': 'Seattle-Tacoma', 'KBOI': 'Boise'}.get(origin_code, origin_code)
@@ -502,8 +532,6 @@ def process_flights():
                         **historical_weather[origin_code],
                         'airport_name': airport_name
                     }
-
-                # Add destination airport if exists
                 dest_code = f.get('destination')
                 if dest_code and dest_code in historical_weather:
                     airport_name = {'KSEA': 'Seattle-Tacoma', 'KBOI': 'Boise'}.get(dest_code, dest_code)
@@ -544,14 +572,17 @@ def process_flights():
                 fd.history_db.update_flight_cancellation_status(
                     f_out.get('number'),
                     f_out.get('scheduled_time')[:10],
-                    True
+                    True,
+                    flight_id=f_out.get('id'),
+                    raw_status=status_raw,
+                    status_source='aerodatabox'
                 )
                     
         elif local_dt <= tomorrow_end:
             processed_future.append(resp_item)
             # Stats: Future Risk
             future_total += 1
-            if is_adverse_weather or inbound_msg:
+            if is_adverse_weather or inbound_msg or (risk_obj and risk_obj.score >= 40):
                 future_risk += 1
             
     # Sort
@@ -591,57 +622,43 @@ def process_flights():
             
     return processed_historical, processed_future, stats, forecast
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check():
     """
-    Health check endpoint for monitoring services like UptimeRobot.
-    Returns 200 OK if all critical services are operational.
+    Lightweight health check endpoint for Fly.io, Docker HEALTHCHECK, and UptimeRobot (supports GET & HEAD).
     """
     try:
         checks = {}
-
-        # Check 1: Database is accessible
+        last_flight_sync = None
         try:
-            stats = fd.history_db.get_recent_stats(1)
-            checks["database"] = "ok" if stats else "warning"
+            with fd.history_db._get_conn() as conn:
+                conn.execute("SELECT 1").fetchone()
+                cnt = conn.execute("SELECT COUNT(*) FROM active_flights").fetchone()[0]
+            checks["database"] = "ok"
+            checks["flights"] = "ok" if cnt > 0 else "warning"
+            last_dt = fd.db.get_last_updated()
+            last_flight_sync = last_dt.isoformat() if last_dt else None
         except Exception as e:
             logger.error(f"Health check - database error: {e}")
             checks["database"] = "error"
-
-        # Check 2: We have flight data
-        try:
-            flights = fd.get_flights()
-            checks["flights"] = "ok" if flights and len(flights) > 0 else "warning"
-        except Exception as e:
-            logger.error(f"Health check - flights error: {e}")
             checks["flights"] = "error"
 
-        # Check 3: Weather API is accessible
-        try:
-            # Check if we've successfully fetched weather recently (within last hour)
-            if wd.last_weather_fetch:
-                time_since_fetch = datetime.now(timezone.utc) - wd.last_weather_fetch
-                if time_since_fetch < timedelta(hours=1):
-                    checks["weather"] = "ok"
-                else:
-                    checks["weather"] = "warning"
-            else:
-                checks["weather"] = "warning"
-        except Exception as e:
-            logger.error(f"Health check - weather error: {e}")
-            checks["weather"] = "warning"
+        if wd.last_weather_fetch:
+            time_since_fetch = datetime.now(timezone.utc) - wd.last_weather_fetch
+            checks["weather"] = "ok" if time_since_fetch < timedelta(hours=1) else "warning"
+        else:
+            checks["weather"] = "ok"  # Weather is fetched lazily on dashboard request
 
-        # Overall status
         has_errors = any(v == "error" for v in checks.values())
         status = "degraded" if has_errors else "healthy"
 
         response = {
             "status": status,
             "timestamp": datetime.now(timezone.utc).isoformat(),
+            "last_flight_sync": last_flight_sync,
             "checks": checks
         }
 
-        # Return 503 if any critical service has errors
         if has_errors:
             raise HTTPException(status_code=503, detail=response)
 
@@ -660,60 +677,90 @@ async def health_check():
             }
         )
 
+def _build_freshness() -> DataFreshness:
+    now = datetime.now(timezone.utc)
+    last_flight_sync = fd.db.get_last_updated()
+    if last_flight_sync:
+        if last_flight_sync.tzinfo is None:
+            last_flight_sync = last_flight_sync.replace(tzinfo=timezone.utc)
+        flight_age_minutes = max(0, int((now - last_flight_sync).total_seconds() / 60))
+        last_flight_sync_str = last_flight_sync.isoformat()
+    else:
+        flight_age_minutes = 9999
+        last_flight_sync_str = "Never"
+
+    last_weather_sync = wd.get_last_weather_sync()
+    if last_weather_sync:
+        if last_weather_sync.tzinfo is None:
+            last_weather_sync = last_weather_sync.replace(tzinfo=timezone.utc)
+        weather_age_minutes = max(0, int((now - last_weather_sync).total_seconds() / 60))
+        last_weather_sync_str = last_weather_sync.isoformat()
+    else:
+        weather_age_minutes = 9999
+        last_weather_sync_str = "Never"
+
+    is_stale = flight_age_minutes > 90 or weather_age_minutes > 60
+    return DataFreshness(
+        last_flight_sync=last_flight_sync_str,
+        last_weather_sync=last_weather_sync_str,
+        flight_data_age_minutes=flight_age_minutes,
+        weather_data_age_minutes=weather_age_minutes,
+        is_stale=is_stale
+    )
+
 @app.get("/api/dashboard", response_model=DashboardData)
-async def get_dashboard_data():
-    # Check cache first
-    if dashboard_cache["valid"] and dashboard_cache["data"]:
-        logger.debug("Serving dashboard from cache")
-        return dashboard_cache["data"]
+async def get_dashboard_data(response: Response):
+    response.headers["Cache-Control"] = "public, max-age=60, s-maxage=300"
+    now = datetime.now(timezone.utc)
+    computed_at = dashboard_cache.get("computed_at")
+    cache_fresh = bool(
+        dashboard_cache["valid"]
+        and dashboard_cache["data"]
+        and computed_at
+        and (now - computed_at).total_seconds() < DASHBOARD_CACHE_TTL_SECONDS
+    )
+
+    if cache_fresh:
+        logger.debug("Serving dashboard from cache (recomputing freshness & live radar)")
+        cached = dashboard_cache["data"]
+        cached.data_freshness = _build_freshness()
+        try:
+            active_window_flights = fd.get_flights(days_back=1, hours_forward=6)
+            cached.live_aircraft = adsb_live.match_active_flights(active_window_flights)
+        except Exception:
+            pass
+        return cached
 
     logger.info("Computing fresh dashboard data")
 
     try:
         hist, fut, stats, forecast = process_flights()
 
-        # FAA Status
+        # FAA Status (15-min cached single XML fetch)
         sea = faa.get_airport_status("SEA")
         boi = faa.get_airport_status("BOI")
 
-        # Data Freshness Calculation
-        now = datetime.now(timezone.utc)
-
-        # Flight data freshness
-        last_flight_sync = fd.db.get_last_updated()
-        if last_flight_sync:
-            flight_age_minutes = int((now - last_flight_sync).total_seconds() / 60)
-            last_flight_sync_str = last_flight_sync.isoformat()
-        else:
-            flight_age_minutes = 9999
-            last_flight_sync_str = "Never"
-
-        # Weather data freshness
-        last_weather_sync = wd.get_last_weather_sync()
-        if last_weather_sync:
-            weather_age_minutes = int((now - last_weather_sync).total_seconds() / 60)
-            last_weather_sync_str = last_weather_sync.isoformat()
-        else:
-            weather_age_minutes = 9999
-            last_weather_sync_str = "Never"
-
-        # Data is considered stale if either flight or weather data is > 60 minutes old
-        is_stale = flight_age_minutes > 60 or weather_age_minutes > 60
-
-        freshness = DataFreshness(
-            last_flight_sync=last_flight_sync_str,
-            last_weather_sync=last_weather_sync_str,
-            flight_data_age_minutes=flight_age_minutes,
-            weather_data_age_minutes=weather_age_minutes,
-            is_stale=is_stale
-        )
-
-        # Get last updated as ISO timestamp for frontend
+        freshness = _build_freshness()
         last_updated_dt = fd.db.get_last_updated()
         last_updated_iso = last_updated_dt.isoformat() if last_updated_dt else None
-
-        # Get History Range
         history_range = fd.history_db.get_history_range()
+
+        briefing = wd.get_aviation_briefing() or {}
+        puw_brief = briefing.get("KPUW") or {}
+        active_runway = pe.determine_active_runway(
+            puw_brief.get("wind_gust_knots") if puw_brief.get("wind_gust_knots") is not None else puw_brief.get("wind_speed_knots"),
+            puw_brief.get("wind_direction"),
+            "KPUW"
+        )
+        puw_trend = wd.get_puw_trend()
+        if puw_trend is not None:
+            puw_trend = {**puw_trend, "active_runway": active_runway}
+        elif active_runway:
+            puw_trend = {"active_runway": active_runway}
+
+        active_window_flights = fd.get_flights(days_back=1, hours_forward=6)
+        live_aircraft = adsb_live.match_active_flights(active_window_flights)
+        hourly_timeline = wd.get_hourly_timeline(fut, hours=24)
 
         dashboard_data = DashboardData(
             historical=hist,
@@ -723,12 +770,18 @@ async def get_dashboard_data():
             stats=stats,
             weather_forecast=forecast,
             data_freshness=freshness,
-            history_range=history_range
+            history_range=history_range,
+            aviation_briefing=briefing,
+            alternate_airports=wd.get_alternate_airports(),
+            puw_trend=puw_trend,
+            pirep_summary=wd.get_pirep_summary(),
+            hourly_timeline=hourly_timeline,
+            live_aircraft=live_aircraft
         )
 
-        # Cache the result
         dashboard_cache["data"] = dashboard_data
         dashboard_cache["valid"] = True
+        dashboard_cache["computed_at"] = datetime.now(timezone.utc)
         logger.info("Dashboard data cached")
 
         return dashboard_data
@@ -738,9 +791,9 @@ async def get_dashboard_data():
 
 @app.post("/api/refresh")
 async def refresh_data():
-    """Manual refresh endpoint - invalidates cache and forces full sync"""
+    """Manual refresh endpoint - bypasses cooldown, forces full sync & invalidates cache"""
     try:
-        sync_and_invalidate(full_sync=True)
+        sync_and_invalidate(full_sync=True, force=True)
         return {"message": "Data refreshed successfully and cache invalidated"}
     except Exception as e:
         logger.error(f"Error refreshing data: {e}", exc_info=True)
@@ -1157,7 +1210,7 @@ async def get_current_weights():
         import json
         import os
 
-        weights_path = os.path.join(os.path.dirname(__file__), 'learned_weights.json')
+        weights_path = "/data/learned_weights.json" if os.path.exists("/data") and os.path.exists("/data/learned_weights.json") else os.path.join(os.path.dirname(__file__), 'learned_weights.json')
 
         if os.path.exists(weights_path):
             with open(weights_path, 'r') as f:
@@ -1180,10 +1233,11 @@ async def get_current_weights():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/monthly-stats")
-async def get_monthly_statistics():
+async def get_monthly_statistics(response: Response):
     """
     Returns monthly statistics from historical flight data.
     """
+    response.headers["Cache-Control"] = "public, max-age=60, s-maxage=300"
     # Check cache first
     if monthly_stats_cache["valid"] and monthly_stats_cache["data"]:
         logger.debug("Serving monthly stats from cache")
@@ -1213,12 +1267,13 @@ async def get_monthly_statistics():
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/bts-monthly-stats")
-async def get_bts_monthly_statistics():
+async def get_bts_monthly_statistics(response: Response):
     """
     Returns BTS (Bureau of Transportation Statistics) monthly statistics for KPUW.
     Includes delay cause breakdown and historical cancellation rates (2020-2025).
     BTS data is static, so cached indefinitely until server restart.
     """
+    response.headers["Cache-Control"] = "public, max-age=300, s-maxage=3600"
     # Check cache first - BTS data never changes, so cache forever
     if bts_stats_cache["valid"] and bts_stats_cache["data"]:
         logger.debug("Serving BTS stats from cache")
@@ -1390,7 +1445,14 @@ async def get_admin_stats():
                     "flights": r[2]
                 }
                 for r in routes
-            ]
+            ],
+            "api_usage": fd.history_db.get_api_usage(days=7),
+            "sync_status": {
+                "last_quick_sync": fd.history_db.get_metadata("last_quick_sync"),
+                "last_full_sync": fd.history_db.get_metadata("last_full_sync"),
+                "last_updated": fd.history_db.get_metadata("last_updated"),
+                "calibration_factor": round(pe.calibration_factor, 3)
+            }
         }
     except Exception as e:
         logger.error(f"Error fetching admin stats: {e}", exc_info=True)
@@ -1473,13 +1535,70 @@ async def get_full_database(limit: int = 1000, offset: int = 0):
         logger.error(f"Error fetching full database: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
 
+class AdsbSighting(BaseModel):
+    flight_ident: str
+    hex: Optional[str] = None
+    reg: Optional[str] = None
+    seen_at: Optional[str] = None
+    lat: Optional[float] = None
+    lon: Optional[float] = None
+    alt_baro: Optional[float] = None
+    ground_speed: Optional[float] = None
+    event_type: Optional[str] = "observed"
+
+class AdsbIngestPayload(BaseModel):
+    sightings: List[AdsbSighting]
+
+@app.post("/api/adsb/sightings")
+async def ingest_adsb_sightings(
+    payload: AdsbIngestPayload,
+    x_adsb_token: Optional[str] = Header(default=None)
+):
+    """
+    Authenticated endpoint for a local ADS-B collector (e.g. Raspberry Pi running readsb/tar1090)
+    to push observed aircraft sightings near PUW, providing zero-cost ground-truth verification.
+    """
+    expected_token = os.getenv("ADSB_INGEST_TOKEN")
+    if not expected_token:
+        raise HTTPException(status_code=503, detail="ADSB_INGEST_TOKEN is not configured on server")
+    if not x_adsb_token or not hmac.compare_digest(x_adsb_token, expected_token):
+        raise HTTPException(status_code=401, detail="Invalid ADS-B ingest token")
+
+    items = [s.dict() for s in payload.sightings]
+    inserted = fd.history_db.record_adsb_sightings(items)
+    fd.history_db.increment_api_usage("adsb", 1)
+
+    # Immediately confirm matching active flights whose status is unconfirmed/scheduled in the past
+    now = datetime.now(timezone.utc)
+    confirmed = 0
+    for f in fd.db.get_all_flights():
+        sched_dt = fd._parse_iso_dt(f.get('scheduled_time_str'))
+        if not sched_dt or sched_dt > now + timedelta(minutes=30):
+            continue
+        status_lower = (f.get('status') or '').lower()
+        if status_lower in ('unknown', 'expected', 'scheduled', 'canceleduncertain', 'cancelleduncertain'):
+            match = fd.history_db.find_adsb_match(f.get('number'), f.get('aircraft_reg'), sched_dt)
+            if match:
+                inferred = 'Landed' if f.get('type') == 'arrival' else 'Departed'
+                f['status'] = inferred
+                fd.db.upsert_flights([f])
+                fd.history_db.upsert_historical_flight_outcome(
+                    f, is_cancelled=False, raw_status=inferred, status_source='adsb'
+                )
+                confirmed += 1
+
+    if confirmed > 0:
+        invalidate_dashboard_cache()
+
+    return {"inserted": inserted, "flights_confirmed": confirmed}
+
 # Mount Static Files (Frontend)
 # Must be after API routes to avoid conflict
 frontend_dist = os.path.join(os.path.dirname(__file__), "../frontend/dist")
 if os.path.exists(frontend_dist):
     app.mount("/assets", StaticFiles(directory=os.path.join(frontend_dist, "assets")), name="assets")
 
-@app.get("/{full_path:path}")
+@app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
 async def serve_spa(full_path: str):
     # API routes are already handled above.
     if full_path.startswith("api"):

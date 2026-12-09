@@ -3,7 +3,9 @@ import json
 import os
 import logging
 import time
+import threading
 from datetime import datetime, timedelta, timezone
+from dateutil import tz
 from .config import Config
 from .history_db import HistoryDatabase
 from .weather_data import WeatherData
@@ -68,9 +70,10 @@ class FlightDatabase:
         return self.history_db.get_historical_predictions()
 
 class AeroDataBoxAPI:
-    def __init__(self, api_key=None, airport_code="KPUW"):
+    def __init__(self, api_key=None, airport_code="KPUW", usage_callback=None):
         self.api_key = api_key or Config.RAPIDAPI_KEY
         self.airport_code = airport_code
+        self.usage_callback = usage_callback
         self.base_url = "https://aerodatabox.p.rapidapi.com/flights/airports/icao"
         self.headers = {
             "x-rapidapi-host": "aerodatabox.p.rapidapi.com",
@@ -82,15 +85,10 @@ class AeroDataBoxAPI:
         """
         Fetches flights for a specific time window (max 12 hours).
         """
-        # Format: YYYY-MM-DDTHH:MM
-        
-        # AeroDataBox endpoint: /flights/airports/icao/{icao}/{fromLocal}/{toLocal}
-        # Note: It expects LOCAL time usually, or we can pass query param?
-        # Docs say: "Dates and times are in Local time of the airport"
-        # KPUW is US/Pacific.
-        
-        # We'll use dateutil.
-        from dateutil import tz
+        if not self.api_key:
+            logger.warning("RAPIDAPI_KEY not configured; skipping AeroDataBox fetch")
+            return []
+
         to_zone = tz.gettz('America/Los_Angeles')
         from_zone = tz.tzutc()
         
@@ -113,6 +111,8 @@ class AeroDataBoxAPI:
         }
         
         try:
+            if self.usage_callback:
+                self.usage_callback("aerodatabox", 1)
             response = requests.get(url, headers=self.headers, params=params, timeout=30)
             if response.status_code == 200:
                 return self._parse_response(response.json())
@@ -192,8 +192,9 @@ class AeroDataBoxAPI:
         return processed
 
 class AviationStackAPI:
-    def __init__(self, api_key):
+    def __init__(self, api_key, usage_callback=None):
         self.api_key = api_key
+        self.usage_callback = usage_callback
         self.base_url = "http://api.aviationstack.com/v1/flights"
         
     def get_flight_status(self, flight_iata):
@@ -201,12 +202,16 @@ class AviationStackAPI:
         Fetch status for a specific flight number.
         Returns the status string (e.g., 'cancelled', 'active', 'landed') or None.
         """
+        if not self.api_key:
+            return None
         params = {
             'access_key': self.api_key,
             'flight_iata': flight_iata,
             'limit': 1  # We only need the latest/most relevant
         }
         try:
+            if self.usage_callback:
+                self.usage_callback("aviationstack", 1)
             response = requests.get(self.base_url, params=params, timeout=10)
             response.raise_for_status()
             data = response.json()
@@ -219,101 +224,155 @@ class AviationStackAPI:
             return None
 
 class FlightData:
+    QUICK_SYNC_COOLDOWN_MINUTES = 45
+    FULL_SYNC_COOLDOWN_HOURS = 10
+
     def __init__(self, airport_code="KPUW"):
         self.airport_code = airport_code
-        self.api = AeroDataBoxAPI(airport_code=airport_code) 
-        self.backup_api = AviationStackAPI(Config.AVIATIONSTACK_KEY)
-        self.api = AeroDataBoxAPI(airport_code=airport_code) 
-        self.backup_api = AviationStackAPI(Config.AVIATIONSTACK_KEY)
         self.db = FlightDatabase()
-        self.history_db = HistoryDatabase()
+        self.history_db = self.db.history_db
+        self.api = AeroDataBoxAPI(
+            airport_code=airport_code,
+            usage_callback=self.history_db.increment_api_usage
+        )
+        self.backup_api = AviationStackAPI(
+            Config.AVIATIONSTACK_KEY,
+            usage_callback=self.history_db.increment_api_usage
+        )
+        self._sync_lock = threading.Lock()
         
     def get_historical_predictions(self):
         return self.db.get_historical_predictions()
-        
-    def smart_sync(self, full_sync=False):
+
+    def _parse_iso_dt(self, ts_str):
+        if not ts_str:
+            return None
+        try:
+            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt
+        except ValueError:
+            return None
+
+    def _is_quiet_hours(self, now_utc):
+        """KPUW has no scheduled commercial departures/arrivals between 00:30 and 04:15 PT."""
+        puw_tz = tz.gettz('America/Los_Angeles')
+        local_now = now_utc.astimezone(puw_tz)
+        hhmm = local_now.hour * 60 + local_now.minute
+        return 30 <= hhmm <= 255  # 00:30 to 04:15 local time
+
+    def smart_sync(self, full_sync=False, force=False, is_startup=False):
         """
-        Intelligently fetch data:
-        - full_sync=True: Fetches last 12h + next 48h (Deep refresh).
-        - full_sync=False: Fetches last 4h + next 8h (Quick refresh for active flights).
+        Intelligently fetch data with persistent cooldowns to prevent cold-start API storms:
+        - is_startup=True: Checks persistent metadata timestamps; skips API calls if fresh.
+        - full_sync=True: Fetches last 12h + next 36h (4 API calls) + max 1 gap fill.
+        - full_sync=False: Fetches last 4h + next 8h (1 API call), skipped during PUW quiet hours.
         """
-        flights = self.db.get_all_flights()
-        now = datetime.now(timezone.utc)
+        if not self._sync_lock.acquire(blocking=False):
+            logger.info("Sync already in progress; skipping overlapping run")
+            return "Sync Skipped (Already Running)"
 
-        # Cleanup old flights from active_flights table on full sync
-        if full_sync:
-            self.history_db.cleanup_old_flights(days_back=7)
+        try:
+            flights = self.db.get_all_flights()
+            now = datetime.now(timezone.utc)
 
-        # Determine fetch needs
-        last_updated = self.db.get_last_updated()
-        is_stale = False
-        if last_updated:
-             # If data is older than 12 hours, consider it stale
-             # Ensure last_updated is timezone-aware for comparison
-             if last_updated.tzinfo is None:
-                 last_updated = last_updated.replace(tzinfo=timezone.utc)
-                 
-             if (now - last_updated) > timedelta(hours=12):
-                 is_stale = True
-                 logger.info(f"Data is stale (Last updated: {last_updated}). Forcing full backfill.")
+            last_quick_dt = self._parse_iso_dt(self.history_db.get_metadata("last_quick_sync"))
+            last_full_dt = self._parse_iso_dt(self.history_db.get_metadata("last_full_sync"))
+            last_updated = self.db.get_last_updated()
+            if last_updated and last_updated.tzinfo is None:
+                last_updated = last_updated.replace(tzinfo=timezone.utc)
 
-        needs_initial_load = not flights or is_stale
+            # Determine if DB is empty or truly stale (> 12h)
+            is_stale = bool(last_updated and (now - last_updated) > timedelta(hours=12))
+            needs_initial_load = (not flights) or is_stale
 
-        if needs_initial_load:
-            logger.info("Performing initial data fetch (Last 3 days + Next 48h)...")
-            # Backfill 3 days (in 12h chunks)
-            for i in range(6): # 6 * 12h = 72h = 3 days
-                end = now - timedelta(hours=12*i)
-                start = end - timedelta(hours=12)
+            # Persistent cooldown protection for Fly.io auto-stop / cold-start wakes
+            if is_startup and not force and not needs_initial_load:
+                full_fresh = bool(last_full_dt and (now - last_full_dt) < timedelta(hours=self.FULL_SYNC_COOLDOWN_HOURS))
+                quick_fresh = bool(
+                    (last_quick_dt and (now - last_quick_dt) < timedelta(minutes=self.QUICK_SYNC_COOLDOWN_MINUTES))
+                    or (last_updated and (now - last_updated) < timedelta(minutes=self.QUICK_SYNC_COOLDOWN_MINUTES))
+                )
+                if full_fresh and quick_fresh:
+                    logger.info("Startup sync skipped: persistent DB cache is still fresh")
+                    return "Startup Sync Skipped (Cache Fresh)"
+                if full_fresh and not quick_fresh:
+                    # Only do a 1-call quick refresh instead of a multi-call full sync on cold start
+                    full_sync = False
+                    logger.info("Startup downgraded to Quick Sync (last full sync is still fresh)")
+
+            if not force and not needs_initial_load:
+                if full_sync and last_full_dt and (now - last_full_dt) < timedelta(hours=self.FULL_SYNC_COOLDOWN_HOURS):
+                    logger.info("Full sync skipped: within cooldown window")
+                    return "Full Sync Skipped (Cooldown)"
+                if not full_sync:
+                    if self._is_quiet_hours(now):
+                        logger.info("Quick sync skipped: PUW overnight quiet hours (00:30-04:15 PT)")
+                        return "Quick Sync Skipped (Quiet Hours)"
+                    if last_quick_dt and (now - last_quick_dt) < timedelta(minutes=self.QUICK_SYNC_COOLDOWN_MINUTES):
+                        logger.info("Quick sync skipped: within cooldown window")
+                        return "Quick Sync Skipped (Cooldown)"
+
+            # Cleanup flights older than 8 days (keeps 7 full days so gap-filler won't refetch boundary day)
+            if full_sync:
+                self.history_db.cleanup_old_flights(days_back=8)
+
+            if needs_initial_load:
+                logger.info("Performing initial data fetch (Last 3 days + Next 36h)...")
+                for i in range(6):  # 6 * 12h = 72h = 3 days
+                    end = now - timedelta(hours=12 * i)
+                    start = end - timedelta(hours=12)
+                    new_flights = self.api.fetch_flights(start, end)
+                    self.db.upsert_flights(new_flights)
+                    time.sleep(1.2)
+
+                for i in range(3):  # 3 * 12h = 36h forward
+                    start = now + timedelta(hours=12 * i)
+                    end = start + timedelta(hours=12)
+                    new_flights = self.api.fetch_flights(start, end)
+                    self.db.upsert_flights(new_flights)
+                    time.sleep(1.2)
+
+                self.history_db.set_metadata("last_full_sync", now.isoformat())
+                self.history_db.set_metadata("last_quick_sync", now.isoformat())
+
+            elif full_sync:
+                logger.info("Performing Full Sync (Last 12h + Next 36h)...")
+                new_flights = self.api.fetch_flights(now - timedelta(hours=12), now)
+                self.db.upsert_flights(new_flights)
+
+                for i in range(3):  # 3 * 12h = 36h forward (covers today + tomorrow)
+                    start = now + timedelta(hours=12 * i)
+                    end = start + timedelta(hours=12)
+                    new_flights = self.api.fetch_flights(start, end)
+                    self.db.upsert_flights(new_flights)
+                    time.sleep(1.2)
+
+                self.history_db.set_metadata("last_full_sync", now.isoformat())
+                self.history_db.set_metadata("last_quick_sync", now.isoformat())
+
+            else:
+                logger.info("Performing Quick Sync (Active Window -4h to +8h)...")
+                start = now - timedelta(hours=4)
+                end = now + timedelta(hours=8)
                 new_flights = self.api.fetch_flights(start, end)
                 self.db.upsert_flights(new_flights)
-                time.sleep(1.5) # Rate limit protection
-                
-            # Fetch Future (Next 48h)
-            for i in range(4): # 4 * 12h = 48h
-                start = now + timedelta(hours=12*i)
-                end = start + timedelta(hours=12)
-                new_flights = self.api.fetch_flights(start, end)
-                self.db.upsert_flights(new_flights)
-                time.sleep(1.5) # Rate limit protection
-                
-        elif full_sync:
-            logger.info("Performing Full Sync (Recent + Future)...")
-            # Fetch last 12h (to catch recent landings)
-            new_flights = self.api.fetch_flights(now - timedelta(hours=12), now)
-            self.db.upsert_flights(new_flights)
-            
-            # Fetch next 48h
-            for i in range(4): # 4 * 12h = 48h
-                start = now + timedelta(hours=12*i)
-                end = start + timedelta(hours=12)
-                new_flights = self.api.fetch_flights(start, end)
-                self.db.upsert_flights(new_flights)
-                time.sleep(1.5) # Rate limit protection
+                self.history_db.set_metadata("last_quick_sync", now.isoformat())
 
-            # Smart Gap Backfill
-            # self.fill_data_gaps(days_back=7) <--- Moved to run on every sync
+            # Verify uncertain past flights via ADS-B first, then AviationStack
+            self._verify_unknowns(now)
 
-        else:
-            logger.info("Performing Quick Sync (Active Window)...")
-            # Fetch -4h to +8h (12h window = 1 API Call)
-            # This covers active arrivals/departures and near-term schedule changes
-            start = now - timedelta(hours=4)
-            end = now + timedelta(hours=8)
-            new_flights = self.api.fetch_flights(start, end)
-            self.db.upsert_flights(new_flights)
-        
-        # --- Verification Step ---
-        # Check for "Unknown" or "Expected" flights in the past 24h
-        self._verify_unknowns(now)
+            # Persist flight outcomes (cancellations & completions) into historical_flights immediately
+            self._sync_outcomes_to_history(now)
 
-        # --- Smart Gap Backfill ---
-        # ONLY run gap filling on full sync (every 8 hours) to reduce API usage
-        # Running on every quick sync (45 min) was causing excessive API calls
-        if full_sync:
-            self.fill_data_gaps(days_back=7)
+            # Smart Gap Backfill (only on full sync, checking last 6 completed days, max 1 gap/run)
+            if full_sync:
+                self.fill_data_gaps(days_back=6, max_gaps_per_run=1)
 
-        return "Sync Complete"
+            return "Sync Complete"
+        finally:
+            self._sync_lock.release()
 
     def fill_data_gaps(self, days_back=7, max_gaps_per_run=2):
         """
@@ -436,49 +495,107 @@ class FlightData:
         except Exception as e:
             logger.error(f"Failed to generate retroactive predictions: {e}")
 
-    def _verify_unknowns(self, now):
+    def _sync_outcomes_to_history(self, now):
         """
-        Check for flights with ambiguous status in the past and verify with backup API.
+        Persist confirmed cancellations (including early future cancellations) and
+        completed past flight outcomes into historical_flights right after sync.
         """
         flights = self.db.get_all_flights()
-        updates_made = False
-        
+        for f in flights:
+            sched_dt = self._parse_iso_dt(f.get('scheduled_time_str'))
+            if not sched_dt:
+                continue
+
+            status_raw = f.get('status') or 'Unknown'
+            status_lower = status_raw.lower()
+
+            # Confirmed cancellation (even if flight hasn't departed yet)
+            if status_lower in ('cancelled', 'canceled'):
+                self.history_db.upsert_historical_flight_outcome(
+                    f, is_cancelled=True, raw_status=status_raw, status_source='aerodatabox'
+                )
+            elif sched_dt < now - timedelta(minutes=30):
+                # Past flight that completed (or confirmed landed/departed/arrived)
+                if status_lower in ('landed', 'arrived', 'departed', 'en route', 'active', 'expected', 'scheduled'):
+                    self.history_db.upsert_historical_flight_outcome(
+                        f, is_cancelled=False, raw_status=status_raw, status_source='aerodatabox'
+                    )
+                # Note: CanceledUncertain is NOT silently marked completed or cancelled until verified
+
+    def _verify_unknowns(self, now):
+        """
+        Check for flights with ambiguous status in the past (including CanceledUncertain)
+        and verify via local ADS-B sightings first (free), then AviationStack if configured.
+        Tracks checked flight_ids in metadata to avoid redundant API calls.
+        """
+        flights = self.db.get_all_flights()
+        checked_raw = self.history_db.get_metadata("verified_flight_ids")
+        try:
+            checked_ids = set(json.loads(checked_raw)) if checked_raw else set()
+        except Exception:
+            checked_ids = set()
+
         candidates = []
         for f in flights:
-            # Parse time
-            # Raw DB uses 'scheduled_time_str'
-            sched_str = f.get('scheduled_time_str')
-            if not sched_str:
+            fid = f.get('id')
+            if not fid or fid in checked_ids:
                 continue
-                
-            try:
-                sched_time = datetime.fromisoformat(sched_str.replace("Z", "+00:00"))
-            except ValueError:
+
+            sched_time = self._parse_iso_dt(f.get('scheduled_time_str'))
+            if not sched_time:
                 continue
-            
-            # Ensure timezone aware
-            if sched_time.tzinfo is None:
-                sched_time = sched_time.replace(tzinfo=timezone.utc)
-                
-            if sched_time < now and sched_time > now - timedelta(hours=24):
-                if f.get('status', '').lower() in ['unknown', 'expected']:
-                    candidates.append(f)
-        
-        if candidates:
-            logger.info(f"Verifying {len(candidates)} uncertain flights with AviationStack...")
-            for f in candidates:
-                # Construct IATA flight number (e.g. AS2132)
-                flight_iata = f['number'].replace(" ", "")
-                
-                real_status = self.backup_api.get_flight_status(flight_iata)
-                if real_status:
-                    logger.info(f"Updated {flight_iata}: {f['status']} -> {real_status}")
-                    f['status'] = real_status.capitalize()
-                    updates_made = True
-                    # Re-upsert the flight with updated status
-                    self.db.upsert_flights([f])
-                else:
-                    logging.warning(f"Could not verify {flight_iata}")
+
+            # Only verify flights at least 30 minutes past scheduled time and within 24h
+            if (now - timedelta(hours=24)) < sched_time < (now - timedelta(minutes=30)):
+                status_lower = (f.get('status') or '').lower()
+                if status_lower in ('unknown', 'expected', 'canceleduncertain', 'cancelleduncertain'):
+                    candidates.append((f, sched_time))
+
+        if not candidates:
+            return
+
+        logger.info(f"Verifying {len(candidates)} uncertain flights (ADS-B / AviationStack)...")
+        changed = False
+        for f, sched_time in candidates:
+            fid = f.get('id')
+            # 1. Try local ADS-B collector sighting first (0 API cost)
+            adsb_match = self.history_db.find_adsb_match(
+                f.get('number'), f.get('aircraft_reg'), sched_time, window_minutes=90
+            )
+            if adsb_match:
+                inferred_status = 'Landed' if f.get('type') == 'arrival' else 'Departed'
+                logger.info(f"ADS-B verified {f.get('number')}: {f.get('status')} -> {inferred_status}")
+                f['status'] = inferred_status
+                self.db.upsert_flights([f])
+                self.history_db.upsert_historical_flight_outcome(
+                    f, is_cancelled=False, raw_status=inferred_status, status_source='adsb'
+                )
+                checked_ids.add(fid)
+                changed = True
+                continue
+
+            # 2. Fall back to AviationStack if API key is configured
+            flight_iata = (f.get('number') or '').replace(" ", "")
+            real_status = self.backup_api.get_flight_status(flight_iata)
+            if real_status:
+                logger.info(f"AviationStack verified {flight_iata}: {f.get('status')} -> {real_status}")
+                f['status'] = real_status.capitalize()
+                self.db.upsert_flights([f])
+                is_canc = real_status.lower() in ('cancelled', 'canceled')
+                self.history_db.upsert_historical_flight_outcome(
+                    f, is_cancelled=is_canc, raw_status=f['status'], status_source='aviationstack'
+                )
+                checked_ids.add(fid)
+                changed = True
+            else:
+                logger.warning(f"Could not verify {flight_iata}; marking checked to avoid repeat calls")
+                checked_ids.add(fid)
+                changed = True
+
+        if changed:
+            # Keep bounded to last 500 checked IDs
+            trimmed = list(checked_ids)[-500:]
+            self.history_db.set_metadata("verified_flight_ids", json.dumps(trimmed))
 
     def get_flights(self, days_back=7, hours_forward=48):
         """

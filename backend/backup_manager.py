@@ -12,10 +12,23 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 class BackupManager:
-    def __init__(self, db_path="history.db", backup_dir="backups"):
-        self.db_path = db_path
+    def __init__(self, db_path=None, backup_dir=None):
+        if db_path is None:
+            if os.path.exists("/data"):
+                self.db_path = "/data/history.db"
+            else:
+                self.db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "history.db")
+        else:
+            self.db_path = db_path
+
+        if backup_dir is None:
+            if os.path.exists("/data"):
+                backup_dir = "/data/backups"
+            else:
+                backup_dir = "backups"
+
         self.backup_dir = Path(backup_dir)
-        self.backup_dir.mkdir(exist_ok=True)
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
 
     def create_backup(self):
         """
