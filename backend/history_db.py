@@ -190,7 +190,8 @@ class HistoryDatabase:
                     "origin_ceiling_ft": "REAL",
                     "dest_ceiling_ft": "REAL",
                     "status_source": "TEXT",
-                    "raw_status": "TEXT"
+                    "raw_status": "TEXT",
+                    "cancellation_code": "TEXT"
                 })
                 self._ensure_columns(conn, "history_log", {
                     "raw_predicted_risk": "REAL"

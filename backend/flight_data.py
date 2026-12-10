@@ -301,6 +301,13 @@ class FlightData:
                     # Only do a 1-call quick refresh instead of a multi-call full sync on cold start
                     full_sync = False
                     logger.info("Startup downgraded to Quick Sync (last full sync is still fresh)")
+                if not full_fresh:
+                    very_stale_full = (last_full_dt is None) or ((now - last_full_dt) >= timedelta(hours=18))
+                    if (not self._is_quiet_hours(now)) or very_stale_full:
+                        full_sync = True
+                        logger.info("Startup promoted to Full Sync (last full sync missing or stale)")
+                    else:
+                        full_sync = False
 
             if not force and not needs_initial_load:
                 if full_sync and last_full_dt and (now - last_full_dt) < timedelta(hours=self.FULL_SYNC_COOLDOWN_HOURS):

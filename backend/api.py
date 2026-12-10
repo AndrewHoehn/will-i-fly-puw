@@ -102,6 +102,7 @@ def daily_maintenance():
         pe.refresh_calibration()
         res = pe.update_weights_from_feature_importance(min_samples=50)
         logger.info(f"Daily self-improvement check: {res.get('status')}, cal={pe.calibration_factor}")
+        fd.history_db.set_metadata("last_maintenance", datetime.now(timezone.utc).isoformat())
         invalidate_dashboard_cache()
     except Exception as e:
         logger.error(f"Daily calibration/weight update failed: {e}")
@@ -135,6 +136,12 @@ def startup_event():
             logger.info("Background startup sync check starting...")
             result = sync_and_invalidate(full_sync=False, is_startup=True)
             logger.info(f"Background startup sync result: {result}")
+
+            maint_interval = int(os.getenv("BACKUP_INTERVAL_HOURS", "24"))
+            last_maint_dt = fd._parse_iso_dt(fd.history_db.get_metadata("last_maintenance"))
+            if last_maint_dt is None or (datetime.now(timezone.utc) - last_maint_dt) >= timedelta(hours=maint_interval):
+                logger.info("Startup triggering overdue daily_maintenance...")
+                daily_maintenance()
         except Exception as e:
             logger.error(f"Failed to perform initial sync on startup: {e}", exc_info=True)
 
@@ -1451,6 +1458,7 @@ async def get_admin_stats():
                 "last_quick_sync": fd.history_db.get_metadata("last_quick_sync"),
                 "last_full_sync": fd.history_db.get_metadata("last_full_sync"),
                 "last_updated": fd.history_db.get_metadata("last_updated"),
+                "last_maintenance": fd.history_db.get_metadata("last_maintenance"),
                 "calibration_factor": round(pe.calibration_factor, 3)
             }
         }
@@ -1598,19 +1606,29 @@ frontend_dist = os.path.join(os.path.dirname(__file__), "../frontend/dist")
 if os.path.exists(frontend_dist):
     app.mount("/assets", StaticFiles(directory=os.path.join(frontend_dist, "assets")), name="assets")
 
+NO_CACHE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
 @app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
 async def serve_spa(full_path: str):
     # API routes are already handled above.
     if full_path.startswith("api"):
         raise HTTPException(status_code=404, detail="API endpoint not found")
 
+    cleaned_path = full_path.lstrip("/")
+
     # Try to serve static files first (favicon, sitemap, robots.txt, manifest, etc.)
-    static_file_path = os.path.join(frontend_dist, full_path)
-    if os.path.isfile(static_file_path):
+    static_file_path = os.path.join(frontend_dist, cleaned_path)
+    if cleaned_path and os.path.isfile(static_file_path):
+        if cleaned_path == "index.html":
+            return FileResponse(static_file_path, headers=NO_CACHE_HEADERS)
         return FileResponse(static_file_path)
 
-    # Otherwise serve index.html for SPA routing
+    # Otherwise serve index.html for SPA routing (never cache so hashed assets stay aligned after deploy)
     index_path = os.path.join(frontend_dist, "index.html")
     if os.path.exists(index_path):
-        return FileResponse(index_path)
+        return FileResponse(index_path, headers=NO_CACHE_HEADERS)
     return {"message": "Frontend not built. Run 'npm run build' in frontend/"}
